@@ -21,7 +21,16 @@ from .api import (
     TionError,
     _msg,
 )
-from .const import DEFAULT_SCAN_INTERVAL, DOMAIN, POLL_DPS
+from .const import (
+    DEFAULT_SCAN_INTERVAL,
+    DOMAIN,
+    DP_CO2,
+    DP_HUMIDITY,
+    DP_STATE_FLAGS,
+    DP_TEMP_OUTDOOR,
+    MAGICAIR_SENSOR_MODELS,
+    POLL_DPS,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -59,6 +68,7 @@ class TionCoordinator(DataUpdateCoordinator[Structure]):
         for vid, device in structure.devices.items():
             if vid in previous:
                 device.dp = dict(previous[vid].dp)
+                device.last_report = previous[vid].last_report
 
         # Publish the new structure before asking the hardware for state, so
         # incoming reports update the objects that entities will read.
@@ -89,15 +99,24 @@ class TionCoordinator(DataUpdateCoordinator[Structure]):
         def handler(subject: str, payload: bytes) -> None:
             if not subject.startswith(f"hw.tx.{sid}.dps."):
                 return
-            vid = subject.rsplit(".", 1)[-1]
             try:
                 report = report_class()
                 report.ParseFromString(payload)
             except Exception:  # noqa: BLE001 - ignore malformed frames
                 return
-            device = self._find_device(vid)
+            location = self.data.locations.get(sid) if self.data else None
+            if location is None:
+                return
+            device = location.devices.get(report.device_id)
+            subject_device = location.devices.get(subject.rsplit(".", 1)[-1])
+            # The gateway can put its own ID in a report sent on a child's topic.
+            if subject_device is not None and (
+                device is None or subject_device.parent_id == device.vid
+            ):
+                device = subject_device
             if device is None:
                 return
+            vid = device.vid
             for dp in report.dps:
                 value = _dp_value(dp)
                 pending = self._pending.get((vid, dp.dp_id))
@@ -108,6 +127,8 @@ class TionCoordinator(DataUpdateCoordinator[Structure]):
                             continue
                     self._pending.pop((vid, dp.dp_id), None)
                 device.dp[dp.dp_id] = value
+            if report.dps:
+                device.last_report = time.monotonic()
             self._schedule_update()
 
         return handler
@@ -165,12 +186,16 @@ class TionCoordinator(DataUpdateCoordinator[Structure]):
             connection = self._nats_subscriptions.get(sid)
             if connection is None or connection.closed:
                 continue
-            query = _msg("iot.device.messaging.DPStateQuery")()
-            query.dp_ids_to_query.extend(POLL_DPS)
-            payload = query.SerializeToString()
             for device in location.devices.values():
+                query = _msg("iot.device.messaging.DPStateQuery")()
+                query.device_id = device.vid
+                query.command_id = int(time.time() * 1000) & 0xFFFFFFFF
+                datapoints = POLL_DPS
+                if device.model in MAGICAIR_SENSOR_MODELS:
+                    datapoints = [DP_STATE_FLAGS, DP_TEMP_OUTDOOR, DP_HUMIDITY, DP_CO2]
+                query.dp_ids_to_query.extend(datapoints)
                 try:
-                    await connection.publish(f"hw.rx.{sid}.dps.{device.vid}", payload)
+                    await connection.publish(f"hw.rx.{sid}.dps.{device.vid}", query.SerializeToString())
                 except Exception:  # noqa: BLE001
                     continue
         # Give the hardware a moment to answer before entities are written.

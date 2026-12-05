@@ -115,8 +115,11 @@ class Device:
     name: str
     model: int
     online: bool
-    room_id: str = ""
+    room_id: bytes = b""
+    room_name: str = ""
+    parent_id: str = ""
     is_gate: bool = False
+    last_report: float = 0
     dp: dict[int, Any] = field(default_factory=dict)
 
     @property
@@ -129,9 +132,11 @@ class Device:
     @property
     def connected(self) -> bool:
         flags = self.dp.get(DP_STATE_FLAGS)
-        if flags is None:
-            return self.online
-        return bool(flags & STATE_FLAG_CONNECTED) or self.online
+        return (
+            self.online
+            or bool((flags or 0) & STATE_FLAG_CONNECTED)
+            or (self.last_report > 0 and time.monotonic() - self.last_report < 180)
+        )
 
     @property
     def is_on(self) -> bool:
@@ -435,13 +440,17 @@ class TionApi:
                 name=raw_location.name.value,
                 ws_token=payload.wstoken,
             )
+            room_names = {room.id.SerializeToString(): room.name.value for room in raw_location.rooms}
             for raw_device in raw_location.devices:
+                room_id = raw_device.roomid.SerializeToString() if raw_device.HasField("roomid") else b""
                 device = Device(
                     vid=raw_device.id.value,
                     name=raw_device.name.value,
                     model=raw_device.model.value,
                     online=raw_device.isonline,
-                    room_id=raw_device.roomid.value if raw_device.HasField("roomid") else "",
+                    room_id=room_id,
+                    room_name=room_names.get(room_id, ""),
+                    parent_id=raw_device.parentid.value if raw_device.HasField("parentid") else "",
                     is_gate=raw_device.isgate,
                 )
                 location.devices[device.vid] = device
@@ -456,6 +465,7 @@ class TionApi:
         """Send several datapoints in one command, so the device applies them together."""
         nats = await self.nats(location)
         request = _msg("iot.device.messaging.DPUpdateRequest")()
+        request.device_id = device.vid
         request.command_id = int(time.time() * 1000) & 0xFFFFFFFF
         request.command_timestamp = int(time.time())
         for dp_id, value in values.items():

@@ -95,7 +95,11 @@ def _async_remove_legacy_entities(hass: HomeAssistant) -> None:
 
     devices = dr.async_get(hass)
     for device in list(devices.devices.values()):
-        identifiers = [value for domain, value in device.identifiers if domain == DOMAIN]
+        identifiers = [
+            identifier[1]
+            for identifier in device.identifiers
+            if len(identifier) == 2 and identifier[0] == DOMAIN
+        ]
         if identifiers and all(LEGACY_UNIQUE_ID.match(value or "") for value in identifiers):
             devices.async_remove_device(device.id)
             devices.async_schedule_save()

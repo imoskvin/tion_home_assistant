@@ -38,6 +38,7 @@ from .const import (
     DP_CO2,
     MANUFACTURER,
     MAGICAIR_SENSOR_MODELS,
+    MODEL_BREEZER_4S,
 )
 from .coordinator import TionCoordinator
 
@@ -135,8 +136,17 @@ class TionSensor(CoordinatorEntity[TionCoordinator], SensorEntity):
 
     @property
     def native_value(self) -> Any:
-        value = self._device.value(self._description.dp_id)
+        device = self._device
+        value = device.value(self._description.dp_id)
         if value is None:
+            return None
+        if (
+            self._description.dp_id == DP_FAN_SPEED_PHY
+            and device.model == MODEL_BREEZER_4S
+            and device.is_on
+            and value == 0
+        ):
+            # Some 4S firmware reports a placeholder even when the fan runs.
             return None
         if self._description.divisor != 1:
             return round(value / self._description.divisor, 1)

@@ -29,8 +29,14 @@ from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 
 from .const import (
     BREEZER_MODELS,
+    DP_FLAP_MODE,
+    DP_HEATER_MODE,
+    DP_HEATER_ON_OFF,
     DP_ON_OFF,
     DP_STATE_FLAGS,
+    FLAP_MODE_4S_OUTSIDE,
+    FLAP_MODE_OUTSIDE,
+    MODEL_BREEZER_4S,
     STATE_FLAG_CONNECTED,
 )
 
@@ -125,6 +131,22 @@ class Device:
     @property
     def is_breezer(self) -> bool:
         return self.model in BREEZER_MODELS
+
+    @property
+    def outside_flap_mode(self) -> int:
+        return FLAP_MODE_4S_OUTSIDE if self.model == MODEL_BREEZER_4S else FLAP_MODE_OUTSIDE
+
+    @property
+    def heater_dp(self) -> int:
+        return DP_HEATER_MODE if self.model == MODEL_BREEZER_4S else DP_HEATER_ON_OFF
+
+    @property
+    def heater_enabled(self) -> bool | None:
+        value = self.value(self.heater_dp)
+        return bool(value) if value in (0, 1) else None
+
+    def heater_command_value(self, enabled: bool) -> int | bool:
+        return int(enabled) if self.model == MODEL_BREEZER_4S else enabled
 
     def value(self, dp_id: int, default: Any = None) -> Any:
         return self.dp.get(dp_id, default)
@@ -471,7 +493,9 @@ class TionApi:
         for dp_id, value in values.items():
             dp = request.commands.add()
             dp.dp_id = dp_id
-            if isinstance(value, bool):
+            if dp_id == DP_FLAP_MODE and device.model == MODEL_BREEZER_4S:
+                dp.enum_value = value
+            elif isinstance(value, bool):
                 dp.bool_value = value
             elif isinstance(value, int):
                 dp.int_value = value

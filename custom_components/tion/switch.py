@@ -10,7 +10,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .api import Device
-from .const import DOMAIN, DP_HEATER_ON_OFF, MANUFACTURER
+from .const import DOMAIN, MANUFACTURER
 from .coordinator import TionCoordinator
 
 
@@ -54,8 +54,8 @@ class TionHeaterSwitch(CoordinatorEntity[TionCoordinator], SwitchEntity):
         return self._device.connected
 
     @property
-    def is_on(self) -> bool:
-        return bool(self._device.value(DP_HEATER_ON_OFF, False))
+    def is_on(self) -> bool | None:
+        return self._device.heater_enabled
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         await self._set(True)
@@ -68,7 +68,5 @@ class TionHeaterSwitch(CoordinatorEntity[TionCoordinator], SwitchEntity):
         if location is None:
             return
         device = self._device
-        device.dp[DP_HEATER_ON_OFF] = value
-        self.coordinator.set_pending(self._vid, DP_HEATER_ON_OFF, value)
-        self.async_write_ha_state()
-        await self.coordinator.api.set_dp(location, device, DP_HEATER_ON_OFF, value)
+        await self.coordinator.api.set_dp(location, device, device.heater_dp, device.heater_command_value(value))
+        await self.coordinator.async_request_refresh()

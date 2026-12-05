@@ -26,14 +26,12 @@ from .api import Device, Location
 from .const import (
     DOMAIN,
     DP_FAN_SPEED_LEVEL,
-    DP_HEATER_ON_OFF,
     DP_FAN_SPEED_MAX_AVAILABLE,
     DP_FLAP_MODE,
     DP_ON_OFF,
     DP_TARGET_TEMPERATURE,
     DP_TEMP_INDOOR,
     DP_TEMP_OUTDOOR,
-    FLAP_MODE_OUTSIDE,
     MANUFACTURER,
     MODEL_BREEZER_3S,
 )
@@ -42,10 +40,10 @@ from .coordinator import TionCoordinator
 _LOGGER = logging.getLogger(__name__)
 
 # One command controls power, speed, airflow and heater.
-PRESETS: dict[str, dict[str, int]] = {
-    PRESET_SLEEP: {"flap": FLAP_MODE_OUTSIDE, "speed": 1},
-    PRESET_COMFORT: {"flap": FLAP_MODE_OUTSIDE, "speed": 2},
-    PRESET_BOOST: {"flap": FLAP_MODE_OUTSIDE, "speed": 6},
+PRESET_SPEEDS: dict[str, int] = {
+    PRESET_SLEEP: 1,
+    PRESET_COMFORT: 2,
+    PRESET_BOOST: 6,
 }
 
 
@@ -148,16 +146,18 @@ class TionClimate(CoordinatorEntity[TionCoordinator], ClimateEntity):
 
     @property
     def preset_modes(self) -> list[str]:
-        return list(PRESETS)
+        return list(PRESET_SPEEDS)
 
     @property
     def preset_mode(self) -> str | None:
-        if not self._device.is_on or self._device.value(DP_HEATER_ON_OFF):
+        device = self._device
+        if not device.is_on or device.heater_enabled is not False:
             return None
-        speed = self._device.value(DP_FAN_SPEED_LEVEL)
-        flap = self._device.value(DP_FLAP_MODE)
-        for preset, config in PRESETS.items():
-            if config["speed"] == speed and config["flap"] == flap:
+        if device.value(DP_FLAP_MODE) != device.outside_flap_mode:
+            return None
+        speed = device.value(DP_FAN_SPEED_LEVEL)
+        for preset, preset_speed in PRESET_SPEEDS.items():
+            if preset_speed == speed:
                 return preset
         return None
 
@@ -191,14 +191,15 @@ class TionClimate(CoordinatorEntity[TionCoordinator], ClimateEntity):
         await self._set(DP_FAN_SPEED_LEVEL, speed)
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
-        preset = PRESETS.get(preset_mode)
-        if preset is None:
+        speed = PRESET_SPEEDS.get(preset_mode)
+        if speed is None:
             return
+        device = self._device
         await self._set_many(
             {
-                DP_HEATER_ON_OFF: False,
-                DP_FLAP_MODE: preset["flap"],
-                DP_FAN_SPEED_LEVEL: preset["speed"],
+                device.heater_dp: device.heater_command_value(False),
+                DP_FLAP_MODE: device.outside_flap_mode,
+                DP_FAN_SPEED_LEVEL: speed,
                 DP_ON_OFF: True,
             }
         )
@@ -229,7 +230,7 @@ class TionClimate(CoordinatorEntity[TionCoordinator], ClimateEntity):
         # The device ignored the batch. Apply the datapoints one by one in a
         # safe order and confirm each step.
         confirmed: set[int] = set()
-        for dp_id in (DP_FAN_SPEED_LEVEL, DP_FLAP_MODE, DP_HEATER_ON_OFF, DP_ON_OFF):
+        for dp_id in (DP_FAN_SPEED_LEVEL, DP_FLAP_MODE, device.heater_dp, DP_ON_OFF):
             if dp_id not in values:
                 continue
             value = values[dp_id]

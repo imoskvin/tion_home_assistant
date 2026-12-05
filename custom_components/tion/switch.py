@@ -5,36 +5,47 @@ from typing import Any
 
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .api import Device
-from .const import DOMAIN, MANUFACTURER
+from .const import (
+    DOMAIN,
+    DP_TURBO_ACTIVE,
+    DP_TURBO_TIME_TARGET,
+    MANUFACTURER,
+    MODEL_BREEZER_4S,
+    TURBO_DURATION_SECONDS,
+)
 from .coordinator import TionCoordinator
 
 
 async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddEntitiesCallback) -> None:
-    """Add the heater switch for every breezer."""
+    """Add heater and supported Turbo switches."""
     coordinator: TionCoordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
     async_add_entities(
         TionHeaterSwitch(coordinator, vid)
         for vid, device in coordinator.data.devices.items()
         if device.is_breezer
     )
+    async_add_entities(
+        TionTurboSwitch(coordinator, vid)
+        for vid, device in coordinator.data.devices.items()
+        if device.model == MODEL_BREEZER_4S
+    )
 
 
-class TionHeaterSwitch(CoordinatorEntity[TionCoordinator], SwitchEntity):
-    """Heater of a breezer. Works independently from fan speed."""
+class TionBreezerSwitch(CoordinatorEntity[TionCoordinator], SwitchEntity):
+    """A switch associated with a breezer."""
 
     _attr_has_entity_name = True
-    _attr_translation_key = "heater"
-    _attr_icon = "mdi:radiator"
 
-    def __init__(self, coordinator: TionCoordinator, vid: str) -> None:
+    def __init__(self, coordinator: TionCoordinator, vid: str, suffix: str) -> None:
         super().__init__(coordinator)
         self._vid = vid
-        self._attr_unique_id = f"{vid}_heater"
+        self._attr_unique_id = f"{vid}_{suffix}"
 
     @property
     def _device(self) -> Device:
@@ -53,15 +64,25 @@ class TionHeaterSwitch(CoordinatorEntity[TionCoordinator], SwitchEntity):
     def available(self) -> bool:
         return self._device.connected
 
-    @property
-    def is_on(self) -> bool | None:
-        return self._device.heater_enabled
-
     async def async_turn_on(self, **kwargs: Any) -> None:
         await self._set(True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self._set(False)
+
+
+class TionHeaterSwitch(TionBreezerSwitch):
+    """Heater of a breezer. Works independently from fan speed."""
+
+    _attr_translation_key = "heater"
+    _attr_icon = "mdi:radiator"
+
+    def __init__(self, coordinator: TionCoordinator, vid: str) -> None:
+        super().__init__(coordinator, vid, "heater")
+
+    @property
+    def is_on(self) -> bool | None:
+        return self._device.heater_enabled
 
     async def _set(self, value: bool) -> None:
         location = self.coordinator.location_of(self._vid)
@@ -70,3 +91,34 @@ class TionHeaterSwitch(CoordinatorEntity[TionCoordinator], SwitchEntity):
         device = self._device
         await self.coordinator.api.set_dp(location, device, device.heater_dp, device.heater_command_value(value))
         await self.coordinator.async_request_refresh()
+
+
+class TionTurboSwitch(TionBreezerSwitch):
+    """Use the 4S timer to enter and leave its native Turbo mode."""
+
+    _attr_name = "Turbo"
+    _attr_icon = "mdi:fan-plus"
+
+    def __init__(self, coordinator: TionCoordinator, vid: str) -> None:
+        super().__init__(coordinator, vid, "turbo")
+
+    @property
+    def available(self) -> bool:
+        return super().available and self.is_on is not None
+
+    @property
+    def is_on(self) -> bool | None:
+        value = self._device.value(DP_TURBO_ACTIVE)
+        return value if isinstance(value, bool) else None
+
+    async def _set(self, value: bool) -> None:
+        if self.is_on is value:
+            return
+        location = self.coordinator.location_of(self._vid)
+        if location is None:
+            raise HomeAssistantError("The TION breezer is unavailable")
+        duration = TURBO_DURATION_SECONDS if value else 0
+        await self.coordinator.api.set_dp(location, self._device, DP_TURBO_TIME_TARGET, duration)
+        await self.coordinator.async_request_refresh()
+        if not await self.coordinator.async_wait_dp(self._vid, DP_TURBO_ACTIVE, value):
+            raise HomeAssistantError("The TION breezer did not confirm the requested Turbo state")

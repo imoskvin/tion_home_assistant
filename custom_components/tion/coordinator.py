@@ -28,7 +28,9 @@ from .const import (
     DP_HUMIDITY,
     DP_STATE_FLAGS,
     DP_TEMP_OUTDOOR,
+    DP_TURBO_ACTIVE,
     MAGICAIR_SENSOR_MODELS,
+    MODEL_BREEZER_4S,
     POLL_DPS,
 )
 
@@ -193,6 +195,8 @@ class TionCoordinator(DataUpdateCoordinator[Structure]):
                 datapoints = POLL_DPS
                 if device.model in MAGICAIR_SENSOR_MODELS:
                     datapoints = [DP_STATE_FLAGS, DP_TEMP_OUTDOOR, DP_HUMIDITY, DP_CO2]
+                elif device.model == MODEL_BREEZER_4S:
+                    datapoints = [*POLL_DPS, DP_TURBO_ACTIVE]
                 query.dp_ids_to_query.extend(datapoints)
                 try:
                     await connection.publish(f"hw.rx.{sid}.dps.{device.vid}", query.SerializeToString())

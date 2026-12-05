@@ -234,6 +234,9 @@ async def rpc(
     url = f"{BASE_URL}/{service}/{method}"
     payload = _frame(message.SerializeToString())
     async with session.post(url, data=payload, headers=headers, timeout=REQUEST_TIMEOUT) as resp:
+        if resp.status >= 400:
+            error = TionAuthError if resp.status == 401 else TionError
+            raise error(f"{method}: HTTP {resp.status}")
         body = await resp.read()
         response_headers = {k.lower(): v for k, v in resp.headers.items()}
 
@@ -505,6 +508,8 @@ class NatsConnection:
         self.location_sid = location_sid
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._reader: asyncio.Task | None = None
+        self._handshake: asyncio.Future[None] | None = None
+        self._buffer = b""
         self._sid = 0
         self._callbacks: list[Callable[[str, bytes], None]] = []
 
@@ -516,20 +521,22 @@ class NatsConnection:
         last_error: Exception | None = None
         for url in NATS_URLS:
             try:
-                ws = await self.session.ws_connect(
+                self._ws = await self.session.ws_connect(
                     url,
                     protocols=(NATS_SUBPROTOCOL,),
                     heartbeat=30,
                     timeout=REQUEST_TIMEOUT,
                 )
-                self._ws = ws
-                break
+                await self._handshake_session()
+                return
             except Exception as err:  # noqa: BLE001 - try the next endpoint
                 last_error = err
                 _LOGGER.debug("NATS connect to %s failed: %s", url, err)
-        if self._ws is None:
-            raise TionError(f"cannot connect to NATS: {last_error}")
+                await self.close()
+        raise TionError(f"cannot connect to NATS: {last_error}")
 
+    async def _handshake_session(self) -> None:
+        assert self._ws is not None
         try:
             info = await asyncio.wait_for(self._ws.receive(), timeout=10)
         except asyncio.TimeoutError as err:
@@ -550,8 +557,15 @@ class NatsConnection:
             "name": "mappV1.1.1225",
         }
         await self._send(b"CONNECT " + json.dumps(connect, separators=(",", ":")).encode() + b"\r\n")
+        self._handshake = asyncio.get_running_loop().create_future()
         await self._send(b"PING\r\n")
         self._reader = asyncio.create_task(self._read_loop())
+        try:
+            await asyncio.wait_for(self._handshake, timeout=10)
+        except asyncio.TimeoutError as err:
+            raise TionError("NATS CONNECT was not acknowledged") from err
+        finally:
+            self._handshake = None
 
     async def _send(self, data: bytes) -> None:
         if self._ws is None:
@@ -581,36 +595,65 @@ class NatsConnection:
                     break
         except asyncio.CancelledError:
             raise
+        except TionError as err:
+            if self._handshake is not None and not self._handshake.done():
+                self._handshake.set_exception(err)
+            else:
+                _LOGGER.warning("TION live updates: %s", err)
         except Exception as err:  # noqa: BLE001 - connection can die at any time
             _LOGGER.debug("NATS reader stopped: %s", err)
         finally:
-            self._ws = None
+            ws, self._ws = self._ws, None
+            if self._handshake is not None and not self._handshake.done():
+                self._handshake.set_exception(TionError("NATS closed before CONNECT was acknowledged"))
+            if ws is not None:
+                await ws.close()
 
     async def _handle(self, data: bytes) -> None:
+        data = self._buffer + data
         index = 0
         while index < len(data):
             end = data.find(b"\r\n", index)
             if end < 0:
-                return
+                break
             line = data[index:end].decode("latin-1")
+            frame_start = index
             index = end + 2
-            if line.startswith("PING"):
+            if line == "PING":
                 await self._send(b"PONG\r\n")
                 continue
+            if line == "PONG":
+                if self._handshake is not None and not self._handshake.done():
+                    self._handshake.set_result(None)
+                continue
+            if line.startswith("-ERR"):
+                reason = line.lower()
+                if "authorization" in reason or "authentication" in reason:
+                    raise TionError("NATS rejected authentication")
+                if "permissions" in reason:
+                    raise TionError("NATS denied a subscription or command")
+                raise TionError("NATS reported a protocol error")
             parts = line.split(" ")
             if parts[0] in ("MSG", "HMSG"):
                 subject = parts[1]
                 header_len = int(parts[-2]) if parts[0] == "HMSG" else 0
                 size = int(parts[-1])
+                if index + size + 2 > len(data):
+                    index = frame_start
+                    break
                 payload = data[index : index + size]
                 index += size + 2
                 body = payload[header_len:] if header_len else payload
                 for callback in self._callbacks:
                     callback(subject, body)
+        self._buffer = data[index:]
 
     async def close(self) -> None:
-        if self._reader:
-            self._reader.cancel()
-        if self._ws:
-            await self._ws.close()
-        self._ws = None
+        reader, self._reader = self._reader, None
+        ws, self._ws = self._ws, None
+        if reader is not None:
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+        if ws is not None:
+            await ws.close()
+        self._buffer = b""

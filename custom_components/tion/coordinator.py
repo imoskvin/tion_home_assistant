@@ -14,6 +14,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from .api import (
     Device,
     Location,
+    NatsConnection,
     Structure,
     TionApi,
     TionAuthError,
@@ -40,8 +41,7 @@ class TionCoordinator(DataUpdateCoordinator[Structure]):
         )
         self.api = api
         self.scan_interval = scan_interval
-        self._nats_locations: dict[str, str] = {}
-        self._nats_ready: set[str] = set()
+        self._nats_subscriptions: dict[str, NatsConnection] = {}
         self._unsub_debounce = None
         # (vid, dp_id) -> (expected value, deadline). Incoming reports that still
         # carry the old value are ignored until the device confirms the change.
@@ -72,19 +72,16 @@ class TionCoordinator(DataUpdateCoordinator[Structure]):
 
     async def _ensure_nats(self, structure: Structure) -> None:
         for sid, location in structure.locations.items():
-            if self._nats_locations.get(sid) != location.ws_token:
-                self._nats_ready.discard(sid)
-            if sid in self._nats_ready:
-                continue
             try:
                 connection = await self.api.nats(location)
+                if self._nats_subscriptions.get(sid) is connection:
+                    continue
                 connection.add_callback(self._make_handler(sid))
                 await connection.subscribe(f"hw.tx.{sid}.>")
             except Exception as err:  # noqa: BLE001 - polling still works
                 _LOGGER.warning("TION: cannot connect to live updates for %s: %s", location.name, err)
                 continue
-            self._nats_ready.add(sid)
-            self._nats_locations[sid] = location.ws_token
+            self._nats_subscriptions[sid] = connection
 
     def _make_handler(self, sid: str):
         report_class = _msg(_DP_STATE_REPORT)
@@ -165,9 +162,8 @@ class TionCoordinator(DataUpdateCoordinator[Structure]):
 
     async def _query_state(self, structure: Structure) -> None:
         for sid, location in structure.locations.items():
-            try:
-                connection = await self.api.nats(location)
-            except Exception:  # noqa: BLE001
+            connection = self._nats_subscriptions.get(sid)
+            if connection is None or connection.closed:
                 continue
             query = _msg("iot.device.messaging.DPStateQuery")()
             query.dp_ids_to_query.extend(POLL_DPS)

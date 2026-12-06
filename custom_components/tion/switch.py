@@ -35,19 +35,11 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddE
         for vid, device in coordinator.data.devices.items()
         if device.model == MODEL_BREEZER_4S
     )
-    room_switches: list[TionRoomAutoSwitch] = []
-    for location in coordinator.data.locations.values():
-        if not location.location_id:
-            continue
-        breezers_by_room: dict[bytes, Device] = {}
-        for device in location.devices.values():
-            if device.is_breezer and device.room_id in location.room_auto_enabled:
-                breezers_by_room.setdefault(device.room_id, device)
-        room_switches.extend(
-            TionRoomAutoSwitch(coordinator, location, device)
-            for device in breezers_by_room.values()
-        )
-    async_add_entities(room_switches)
+    async_add_entities(
+        TionRoomAutoSwitch(coordinator, location, device)
+        for location in coordinator.data.locations.values()
+        for device in location.auto_control_breezers()
+    )
 
 
 class TionBreezerSwitch(CoordinatorEntity[TionCoordinator], SwitchEntity):
@@ -160,7 +152,8 @@ class TionRoomAutoSwitch(TionBreezerSwitch):
     @property
     def is_on(self) -> bool | None:
         location = self._location
-        return location.room_auto_enabled.get(self._room_id) if location else None
+        profile = location.room_auto_profiles.get(self._room_id) if location else None
+        return profile.enabled if profile is not None else None
 
     async def _set(self, value: bool) -> None:
         location = self._location

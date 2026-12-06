@@ -60,6 +60,17 @@
     }
   },
   "entity": {
+    "number": {
+      "minimum_fan_speed": {
+        "name": "Минимальная скорость"
+      },
+      "maximum_fan_speed": {
+        "name": "Максимальная скорость"
+      },
+      "co2_target": {
+        "name": "Целевой CO₂"
+      }
+    },
     "switch": {
       "auto_control": {
         "name": "Автоуправление"

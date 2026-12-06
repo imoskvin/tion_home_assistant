@@ -21,7 +21,7 @@ import secrets
 import struct
 import string
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 from uuid import UUID
 
@@ -167,6 +167,27 @@ class Device:
         return bool(self.dp.get(DP_ON_OFF, False))
 
 
+@dataclass(frozen=True)
+class RoomAutoProfile:
+    """MagicAir's native auto-control profile for a room."""
+
+    enabled: bool
+    minimum: int
+    maximum: int
+    co2_target: int
+    algorithm: int
+
+    @classmethod
+    def from_proto(cls, profile: Any) -> RoomAutoProfile:
+        return cls(
+            profile.enabled,
+            profile.speedmin,
+            profile.speedmax,
+            profile.co2target,
+            profile.currentco2alg,
+        )
+
+
 @dataclass
 class Location:
     """A location (home) with its devices and NATS token."""
@@ -176,7 +197,17 @@ class Location:
     devices: dict[str, Device] = field(default_factory=dict)
     ws_token: str = ""
     location_id: str = ""
-    room_auto_enabled: dict[bytes, bool] = field(default_factory=dict)
+    room_auto_profiles: dict[bytes, RoomAutoProfile] = field(default_factory=dict)
+
+    def auto_control_breezers(self) -> list[Device]:
+        """Return one representative breezer per room with a native profile."""
+        if not self.location_id:
+            return []
+        breezers: dict[bytes, Device] = {}
+        for device in self.devices.values():
+            if device.is_breezer and device.room_id in self.room_auto_profiles:
+                breezers.setdefault(device.room_id, device)
+        return list(breezers.values())
 
 
 @dataclass
@@ -477,7 +508,7 @@ class TionApi:
                 room_id = room.id.SerializeToString()
                 room_names[room_id] = room.name.value
                 if room.HasField("autocontrolparams"):
-                    location.room_auto_enabled[room_id] = room.autocontrolparams.enabled
+                    location.room_auto_profiles[room_id] = RoomAutoProfile.from_proto(room.autocontrolparams)
             for raw_device in raw_location.devices:
                 room_id = raw_device.roomid.SerializeToString() if raw_device.HasField("roomid") else b""
                 device = Device(
@@ -495,7 +526,13 @@ class TionApi:
         return structure
 
     async def set_room_auto_enabled(self, location: Location, room_id: bytes, enabled: bool) -> None:
-        """Change only the room profile's enabled flag and confirm it from MagicAir."""
+        """Change only the room profile's enabled flag."""
+        await self.update_room_auto_profile(location, room_id, enabled=enabled)
+
+    async def update_room_auto_profile(
+        self, location: Location, room_id: bytes, **changes: int | bool
+    ) -> None:
+        """Apply changes to the current room profile and confirm them from MagicAir."""
         if not location.location_id or not room_id:
             raise TionError("Missing MagicAir location or room ID")
         key = (location.location_id, room_id)
@@ -505,16 +542,19 @@ class TionApi:
             # Room RPCs are scoped by the home's UUID in the locationid metadata.
             headers = {"locationid": location.location_id}
             current = await self._get_room_auto_params(identifier, headers)
-            if current.enabled == enabled:
+            updated = replace(current, **changes)
+            if updated == current:
                 return
+            if ("minimum" in changes or "maximum" in changes) and updated.minimum > updated.maximum:
+                raise TionError("Minimum fan speed cannot exceed maximum fan speed")
 
             request = _msg(f"{ROOM_NAMESPACE}.SetAutoControlParamsRequest")()
             request.roomid.CopyFrom(identifier)
-            request.enabled = enabled
-            request.speedmin = current.speedmin
-            request.speedmax = current.speedmax
-            request.co2target = current.co2target
-            request.currentco2alg = current.currentco2alg
+            request.enabled = updated.enabled
+            request.speedmin = updated.minimum
+            request.speedmax = updated.maximum
+            request.co2target = updated.co2_target
+            request.currentco2alg = updated.algorithm
             result = await call(
                 self.session,
                 f"{ROOM_NAMESPACE}.RoomServiceWriter",
@@ -527,11 +567,11 @@ class TionApi:
             if result.WhichOneof("result") != "ok" or not result.ok:
                 raise TionError(_error_from(result) or "MagicAir did not accept the auto-control change")
 
-            current = await self._get_room_auto_params(identifier, headers)
-            if current.enabled != enabled:
-                raise TionError("MagicAir did not confirm the requested auto-control state")
+            confirmed = await self._get_room_auto_params(identifier, headers)
+            if any(getattr(confirmed, key) != value for key, value in changes.items()):
+                raise TionError("MagicAir did not confirm the requested auto-control profile")
 
-    async def _get_room_auto_params(self, room_id: Any, headers: dict[str, str]) -> Any:
+    async def _get_room_auto_params(self, room_id: Any, headers: dict[str, str]) -> RoomAutoProfile:
         result = await call(
             self.session,
             f"{ROOM_NAMESPACE}.RoomServiceReader",
@@ -543,7 +583,7 @@ class TionApi:
         )
         if result.WhichOneof("result") != "success":
             raise TionError(_error_from(result) or "MagicAir did not return an auto-control profile")
-        return result.success
+        return RoomAutoProfile.from_proto(result.success)
 
     async def set_dp(self, location: Location, device: Device, dp_id: int, value: Any) -> None:
         """Send a single DP update to a device."""

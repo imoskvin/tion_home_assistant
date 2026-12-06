@@ -52,6 +52,17 @@
     }
   },
   "entity": {
+    "number": {
+      "minimum_fan_speed": {
+        "name": "Minimum fan speed"
+      },
+      "maximum_fan_speed": {
+        "name": "Maximum fan speed"
+      },
+      "co2_target": {
+        "name": "CO₂ target"
+      }
+    },
     "switch": {
       "auto_control": {
         "name": "Auto control"

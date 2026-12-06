@@ -69,6 +69,9 @@
       },
       "co2_target": {
         "name": "Целевой CO₂"
+      },
+      "turbo_duration": {
+        "name": "Длительность Turbo"
       }
     },
     "switch": {

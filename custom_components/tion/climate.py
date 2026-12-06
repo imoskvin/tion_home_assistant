@@ -18,6 +18,7 @@ from homeassistant.components.climate import (
 )
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -32,6 +33,7 @@ from .const import (
     DP_TARGET_TEMPERATURE,
     DP_TEMP_INDOOR,
     DP_TEMP_OUTDOOR,
+    DP_TURBO_ACTIVE,
     MANUFACTURER,
     MODEL_BREEZER_3S,
 )
@@ -95,21 +97,28 @@ class TionClimate(CoordinatorEntity[TionCoordinator], ClimateEntity):
 
     @property
     def supported_features(self) -> ClimateEntityFeature:
-        return (
+        features = (
             ClimateEntityFeature.FAN_MODE
             | ClimateEntityFeature.PRESET_MODE
-            | ClimateEntityFeature.TARGET_TEMPERATURE
             | ClimateEntityFeature.TURN_ON
             | ClimateEntityFeature.TURN_OFF
         )
+        if self.hvac_mode == HVACMode.HEAT:
+            features |= ClimateEntityFeature.TARGET_TEMPERATURE
+        return features
 
     @property
     def hvac_modes(self) -> list[HVACMode]:
-        return [HVACMode.OFF, HVACMode.FAN_ONLY]
+        return [HVACMode.OFF, HVACMode.FAN_ONLY, HVACMode.HEAT]
 
     @property
-    def hvac_mode(self) -> HVACMode:
-        return HVACMode.FAN_ONLY if self._device.is_on else HVACMode.OFF
+    def hvac_mode(self) -> HVACMode | None:
+        device = self._device
+        if not device.is_on:
+            return HVACMode.OFF
+        if (heater := device.heater_enabled) is None:
+            return None
+        return HVACMode.HEAT if heater else HVACMode.FAN_ONLY
 
     @property
     def current_temperature(self) -> float | None:
@@ -122,6 +131,8 @@ class TionClimate(CoordinatorEntity[TionCoordinator], ClimateEntity):
 
     @property
     def target_temperature(self) -> float | None:
+        if self.hvac_mode != HVACMode.HEAT:
+            return None
         value = self._device.value(DP_TARGET_TEMPERATURE)
         return None if value is None else round(value / 10, 1)
 
@@ -163,9 +174,28 @@ class TionClimate(CoordinatorEntity[TionCoordinator], ClimateEntity):
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         if hvac_mode == HVACMode.OFF:
-            await self._set(DP_ON_OFF, False)
+            await self.async_turn_off()
             return
-        await self._set(DP_ON_OFF, True)
+
+        device = self._device
+        enable_heater = hvac_mode == HVACMode.HEAT
+        if enable_heater and device.value(DP_TURBO_ACTIVE) is True:
+            raise HomeAssistantError("Stop Turbo before enabling heating")
+        values = {}
+        if device.heater_enabled is not enable_heater:
+            values[device.heater_dp] = device.heater_command_value(enable_heater)
+        if not device.is_on:
+            values[DP_ON_OFF] = True
+        if not values:
+            return
+
+        location = self._location
+        if location is None:
+            raise HomeAssistantError("The TION breezer is unavailable")
+        await self.coordinator.api.set_dps(location, device, values)
+        await self.coordinator.async_request_refresh()
+        if not await self.coordinator.async_wait_all(self._vid, values, timeout=25):
+            raise HomeAssistantError("The TION breezer did not confirm the requested mode")
 
     async def async_turn_on(self) -> None:
         await self._set(DP_ON_OFF, True)
@@ -174,8 +204,10 @@ class TionClimate(CoordinatorEntity[TionCoordinator], ClimateEntity):
         await self._set(DP_ON_OFF, False)
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
+        if (hvac_mode := kwargs.get("hvac_mode")) is not None:
+            await self.async_set_hvac_mode(hvac_mode)
         temperature = kwargs.get(ATTR_TEMPERATURE)
-        if temperature is not None:
+        if temperature is not None and self.hvac_mode == HVACMode.HEAT:
             await self._set(DP_TARGET_TEMPERATURE, int(round(temperature * 10)))
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:

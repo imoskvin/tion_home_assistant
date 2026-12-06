@@ -69,6 +69,9 @@
       },
       "co2_target": {
         "name": "CO₂ target"
+      },
+      "turbo_duration": {
+        "name": "Turbo duration"
       }
     },
     "switch": {

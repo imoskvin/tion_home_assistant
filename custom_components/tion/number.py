@@ -1,11 +1,11 @@
-"""Editable limits in a room's native MagicAir auto-control profile."""
+"""Editable MagicAir room limits and TION Turbo duration."""
 from __future__ import annotations
 
 from math import isfinite
 
 from homeassistant.components.number import NumberEntity, NumberEntityDescription, NumberMode
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EntityCategory
+from homeassistant.const import EntityCategory, UnitOfTime
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -13,7 +13,14 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .api import Device, Location, RoomAutoProfile, TionError
-from .const import DOMAIN, MANUFACTURER
+from .const import (
+    CONF_TURBO_DURATIONS,
+    DEFAULT_TURBO_DURATION_MINUTES,
+    DOMAIN,
+    MANUFACTURER,
+    MAX_TURBO_DURATION_MINUTES,
+    MODEL_BREEZER_4S,
+)
 from .coordinator import TionCoordinator
 
 LIMITS = (
@@ -42,7 +49,7 @@ LIMITS = (
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
-    """Attach the three limits to the breezer representing each supported room."""
+    """Attach room limits and per-device Turbo settings to breezers."""
     coordinator: TionCoordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
     async_add_entities(
         TionRoomLimit(coordinator, location, device, description)
@@ -50,6 +57,49 @@ async def async_setup_entry(
         for device in location.auto_control_breezers()
         for description in LIMITS
     )
+    async_add_entities(
+        TionTurboDuration(entry, device)
+        for device in coordinator.data.devices.values()
+        if device.model == MODEL_BREEZER_4S
+    )
+
+
+class TionTurboDuration(NumberEntity):
+    """Set the duration used the next time Home Assistant starts Turbo."""
+
+    _attr_has_entity_name = True
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_translation_key = "turbo_duration"
+    _attr_icon = "mdi:timer-outline"
+    _attr_mode = NumberMode.BOX
+    _attr_native_unit_of_measurement = UnitOfTime.MINUTES
+    _attr_native_min_value = 1
+    _attr_native_max_value = MAX_TURBO_DURATION_MINUTES
+    _attr_native_step = 1
+
+    def __init__(self, entry: ConfigEntry, device: Device) -> None:
+        self._entry = entry
+        self._vid = device.vid
+        self._attr_unique_id = f"{device.vid}_turbo_duration"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, device.vid)}, manufacturer=MANUFACTURER, name=device.name
+        )
+
+    @property
+    def native_value(self) -> int:
+        return self._entry.data.get(CONF_TURBO_DURATIONS, {}).get(
+            self._vid, DEFAULT_TURBO_DURATION_MINUTES
+        )
+
+    async def async_set_native_value(self, value: float) -> None:
+        """Save the duration for this device without starting Turbo."""
+        if not 1 <= value <= MAX_TURBO_DURATION_MINUTES or int(value) != value:
+            raise HomeAssistantError("Turbo duration must be a whole number from 1 to 30 minutes")
+        durations = {**self._entry.data.get(CONF_TURBO_DURATIONS, {}), self._vid: int(value)}
+        self.hass.config_entries.async_update_entry(
+            self._entry, data={**self._entry.data, CONF_TURBO_DURATIONS: durations}
+        )
+        self.async_write_ha_state()
 
 
 class TionRoomLimit(CoordinatorEntity[TionCoordinator], NumberEntity):

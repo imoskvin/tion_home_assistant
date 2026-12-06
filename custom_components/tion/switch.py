@@ -7,6 +7,7 @@ import time
 from typing import Any
 
 from homeassistant.components.switch import SwitchEntity
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import DeviceInfo
@@ -16,30 +17,31 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .api import Device, Location, TionError
 from .const import (
+    CONF_TURBO_DURATIONS,
+    DEFAULT_TURBO_DURATION_MINUTES,
     DOMAIN,
     DP_TURBO_ACTIVE,
     DP_TURBO_TIME_TARGET,
     MANUFACTURER,
     MODEL_BREEZER_4S,
-    TURBO_DURATION_SECONDS,
 )
 from .coordinator import TionCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
 
-async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddEntitiesCallback) -> None:
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
     """Add the supported device and room switches."""
     coordinator: TionCoordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
     store = Store[dict[str, bool]](hass, 1, f"{DOMAIN}.{entry.entry_id}.turbo_auto_restore")
-    turbo_restore = TurboAutoRestore(store, await store.async_load() or {})
+    turbo_restore = TurboRestore(store, await store.async_load() or {})
     async_add_entities(
         TionHeaterSwitch(coordinator, vid)
         for vid, device in coordinator.data.devices.items()
         if device.is_breezer
     )
     async_add_entities(
-        TionTurboSwitch(coordinator, vid, turbo_restore)
+        TionTurboSwitch(coordinator, vid, turbo_restore, entry)
         for vid, device in coordinator.data.devices.items()
         if device.model == MODEL_BREEZER_4S
     )
@@ -85,10 +87,11 @@ class TionBreezerSwitch(CoordinatorEntity[TionCoordinator], SwitchEntity):
 
 
 class TionHeaterSwitch(TionBreezerSwitch):
-    """Heater of a breezer. Works independently from fan speed."""
+    """Keep the independent heater control available for existing callers."""
 
     _attr_translation_key = "heater"
     _attr_icon = "mdi:radiator"
+    _attr_entity_registry_visible_default = False
 
     def __init__(self, coordinator: TionCoordinator, vid: str) -> None:
         super().__init__(coordinator, vid, "heater")
@@ -106,8 +109,8 @@ class TionHeaterSwitch(TionBreezerSwitch):
         await self.coordinator.async_request_refresh()
 
 
-class TurboAutoRestore:
-    """Keep track of auto-control suspended for Turbo, even across a restart."""
+class TurboRestore:
+    """Keep settings suspended for Turbo, even across a restart."""
 
     def __init__(self, store: Store[dict[str, bool]], pending: dict[str, bool]) -> None:
         self._store = store
@@ -118,31 +121,35 @@ class TurboAutoRestore:
     def lock_for(self, key: str) -> asyncio.Lock:
         return self._room_locks.setdefault(key, asyncio.Lock())
 
-    def needs_restore(self, key: str) -> bool:
-        return self._pending.get(key, False)
+    def saved(self, key: str) -> bool | None:
+        return self._pending.get(key)
 
-    async def set_pending(self, key: str, pending: bool) -> None:
+    async def save(self, key: str, value: bool | None) -> None:
         async with self._save_lock:
-            if self.needs_restore(key) == pending:
+            if self.saved(key) is value:
                 return
             updated = self._pending.copy()
-            if pending:
-                updated[key] = True
-            else:
+            if value is None:
                 updated.pop(key, None)
+            else:
+                updated[key] = value
             await self._store.async_save(updated)
             self._pending = updated
 
 
 class TionTurboSwitch(TionBreezerSwitch):
-    """Use the 4S Turbo timer and temporarily suspend native room auto-control."""
+    """Use the 4S Turbo timer and temporarily suspend heating and auto-control."""
 
     _attr_name = "Turbo"
     _attr_icon = "mdi:fan-plus"
 
-    def __init__(self, coordinator: TionCoordinator, vid: str, restore: TurboAutoRestore) -> None:
+    def __init__(
+        self, coordinator: TionCoordinator, vid: str, restore: TurboRestore, entry: ConfigEntry
+    ) -> None:
         super().__init__(coordinator, vid, "turbo")
         self._restore = restore
+        self._heater_key = f"heater:{vid}"
+        self._entry = entry
         self._restore_task: asyncio.Task[None] | None = None
         self._restore_retry_at = 0.0
 
@@ -158,12 +165,12 @@ class TionTurboSwitch(TionBreezerSwitch):
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
         self.async_on_remove(self._cancel_restore_task)
-        self._schedule_auto_restore()
+        self._schedule_reconcile()
 
     @callback
     def _handle_coordinator_update(self) -> None:
         super()._handle_coordinator_update()
-        self._schedule_auto_restore()
+        self._schedule_reconcile()
 
     @callback
     def _cancel_restore_task(self) -> None:
@@ -171,8 +178,9 @@ class TionTurboSwitch(TionBreezerSwitch):
             self._restore_task.cancel()
 
     @callback
-    def _schedule_auto_restore(self) -> None:
-        if self.is_on is not False or time.monotonic() < self._restore_retry_at:
+    def _schedule_reconcile(self) -> None:
+        active = self.is_on
+        if active is None or time.monotonic() < self._restore_retry_at:
             return
         if self._restore_task is not None and not self._restore_task.done():
             return
@@ -181,11 +189,18 @@ class TionTurboSwitch(TionBreezerSwitch):
             return
         room_id = self._device.room_id
         key = self._restore_key(location, room_id)
-        if not self._restore.needs_restore(key) or self._restore.lock_for(key).locked():
+        if self._restore.lock_for(key).locked():
+            return
+        heater = self._device.heater_enabled
+        saved_heater = self._restore.saved(self._heater_key)
+        if active:
+            if heater is None or (heater is False and saved_heater is not None):
+                return
+        elif saved_heater is None and self._restore.saved(key) is not True:
             return
         self._restore_retry_at = time.monotonic() + 15
         self._restore_task = self.hass.async_create_task(
-            self._async_restore_after_report(location, room_id, key)
+            self._async_reconcile(location, room_id, key)
         )
 
     def _restore_key(self, location: Location, room_id: bytes) -> str:
@@ -193,13 +208,20 @@ class TionTurboSwitch(TionBreezerSwitch):
             return f"{location.location_id}:{room_id.hex()}"
         return f"device:{self._vid}"
 
-    async def _async_restore_after_report(self, location: Location, room_id: bytes, key: str) -> None:
+    async def _async_reconcile(self, location: Location, room_id: bytes, key: str) -> None:
         try:
             async with self._restore.lock_for(key):
-                if self.is_on is False:
-                    await self._restore_auto_if_stopped(location, room_id, key)
+                if self.is_on is True:
+                    try:
+                        await self._suspend_heater(location)
+                    except Exception:
+                        await self._set_duration(location, False)
+                        await self._restore_after_stop(location, room_id, key)
+                        raise
+                else:
+                    await self._restore_after_stop(location, room_id, key)
         except Exception as err:  # noqa: BLE001 - keep the pending restore for the next update
-            _LOGGER.warning("Unable to restore MagicAir auto-control after Turbo: %s", err)
+            _LOGGER.warning("Unable to reconcile settings for Turbo: %s", err)
 
     async def _set(self, value: bool) -> None:
         location = self.coordinator.location_of(self._vid)
@@ -214,17 +236,18 @@ class TionTurboSwitch(TionBreezerSwitch):
             else:
                 if self.is_on is not False:
                     await self._set_duration(location, False)
-                await self._restore_auto_if_stopped(location, room_id, key)
+                await self._restore_after_stop(location, room_id, key)
 
     async def _start(self, location: Location, room_id: bytes, key: str) -> None:
         attempted_turbo = False
         try:
+            await self._suspend_heater(location)
             if location.location_id and room_id in location.room_auto_profiles:
                 profile = await self.coordinator.api.update_room_auto_profile(
                     location,
                     room_id,
                     enabled=False,
-                    before_write=lambda: self._restore.set_pending(key, True),
+                    before_write=lambda: self._restore.save(key, True),
                 )
                 self.coordinator.async_publish_room_auto_profile(location.sid, room_id, profile)
             attempted_turbo = True
@@ -233,13 +256,42 @@ class TionTurboSwitch(TionBreezerSwitch):
             try:
                 if attempted_turbo:
                     await self._set_duration(location, False)
-                await self._restore_auto_if_stopped(location, room_id, key)
+                await self._restore_after_stop(location, room_id, key)
             except Exception as err:  # noqa: BLE001 - preserve the original error and the saved restore
                 _LOGGER.warning("Unable to roll back a failed Turbo start: %s", err)
             raise
 
+    async def _suspend_heater(self, location: Location) -> None:
+        heater = self._device.heater_enabled
+        if heater is None:
+            raise HomeAssistantError("The TION breezer did not report its heater setting")
+        if self._restore.saved(self._heater_key) is None:
+            await self._restore.save(self._heater_key, heater)
+        if heater:
+            await self._set_heater(location, False)
+
+    async def _set_heater(self, location: Location, enabled: bool) -> None:
+        device = self._device
+        value = device.heater_command_value(enabled)
+        await self.coordinator.api.set_dp(location, device, device.heater_dp, value)
+        await self.coordinator.async_request_refresh()
+        if not await self.coordinator.async_wait_dp(self._vid, device.heater_dp, value, timeout=25):
+            raise HomeAssistantError("The TION breezer did not confirm the requested heater setting")
+
+    async def _restore_after_stop(self, location: Location, room_id: bytes, key: str) -> None:
+        if self.is_on is not False:
+            return
+        try:
+            if (heater := self._restore.saved(self._heater_key)) is not None:
+                # Repeat an enabled setting even if disabling it timed out.
+                if heater or self._device.heater_enabled is not heater:
+                    await self._set_heater(location, heater)
+                await self._restore.save(self._heater_key, None)
+        finally:
+            await self._restore_auto_if_stopped(location, room_id, key)
+
     async def _restore_auto_if_stopped(self, location: Location, room_id: bytes, key: str) -> None:
-        if not self._restore.needs_restore(key):
+        if self._restore.saved(key) is not True:
             return
         current = self.coordinator.data.locations.get(location.sid, location)
         if any(
@@ -249,10 +301,13 @@ class TionTurboSwitch(TionBreezerSwitch):
             return
         profile = await self.coordinator.api.update_room_auto_profile(current, room_id, enabled=True)
         self.coordinator.async_publish_room_auto_profile(current.sid, room_id, profile)
-        await self._restore.set_pending(key, False)
+        await self._restore.save(key, None)
 
     async def _set_duration(self, location: Location, value: bool) -> None:
-        duration = TURBO_DURATION_SECONDS if value else 0
+        minutes = self._entry.data.get(CONF_TURBO_DURATIONS, {}).get(
+            self._vid, DEFAULT_TURBO_DURATION_MINUTES
+        )
+        duration = minutes * 60 if value else 0
         await self.coordinator.api.set_dp(location, self._device, DP_TURBO_TIME_TARGET, duration)
         await self.coordinator.async_request_refresh()
         if not await self.coordinator.async_wait_dp(self._vid, DP_TURBO_ACTIVE, value):

@@ -23,6 +23,7 @@ import string
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
+from uuid import UUID
 
 import aiohttp
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
@@ -52,6 +53,7 @@ REQUEST_TIMEOUT = 20
 
 ACCOUNT_SERVICE = "api.v1.user.account.AccountService"
 LOCATION_SERVICE = "api.v1.scheme.location.LocationServiceReader"
+ROOM_NAMESPACE = "api.v1.scheme.room"
 
 # Confirmation code kinds, see api.v1.user.account.ConfirmationCodeType.
 CONFIRMATION_LOGIN = 5
@@ -173,6 +175,8 @@ class Location:
     name: str
     devices: dict[str, Device] = field(default_factory=dict)
     ws_token: str = ""
+    location_id: str = ""
+    room_auto_enabled: dict[bytes, bool] = field(default_factory=dict)
 
 
 @dataclass
@@ -404,6 +408,7 @@ class TionApi:
         self.tokens = tokens
         self.on_tokens = on_tokens
         self._refresh_lock = asyncio.Lock()
+        self._room_auto_locks: dict[tuple[str, bytes], asyncio.Lock] = {}
         self._access_expires_at = 0.0
         self._decode_access_expiry()
 
@@ -457,12 +462,22 @@ class TionApi:
         structure = Structure()
         payload = response.success
         for raw_location in payload.fullstructurelocations:
+            guid = raw_location.id.value
+            location_id = ""
+            if raw_location.HasField("id") and raw_location.id.HasField("value"):
+                location_id = str(UUID(bytes_le=guid.lo.to_bytes(8, "little") + guid.hi.to_bytes(8, "little")))
             location = Location(
                 sid=raw_location.sid.value,
                 name=raw_location.name.value,
                 ws_token=payload.wstoken,
+                location_id=location_id,
             )
-            room_names = {room.id.SerializeToString(): room.name.value for room in raw_location.rooms}
+            room_names: dict[bytes, str] = {}
+            for room in raw_location.rooms:
+                room_id = room.id.SerializeToString()
+                room_names[room_id] = room.name.value
+                if room.HasField("autocontrolparams"):
+                    location.room_auto_enabled[room_id] = room.autocontrolparams.enabled
             for raw_device in raw_location.devices:
                 room_id = raw_device.roomid.SerializeToString() if raw_device.HasField("roomid") else b""
                 device = Device(
@@ -478,6 +493,57 @@ class TionApi:
                 location.devices[device.vid] = device
             structure.locations[location.sid] = location
         return structure
+
+    async def set_room_auto_enabled(self, location: Location, room_id: bytes, enabled: bool) -> None:
+        """Change only the room profile's enabled flag and confirm it from MagicAir."""
+        if not location.location_id or not room_id:
+            raise TionError("Missing MagicAir location or room ID")
+        key = (location.location_id, room_id)
+        async with self._room_auto_locks.setdefault(key, asyncio.Lock()):
+            await self.ensure_token()
+            identifier = _msg("domain.entities.RoomId").FromString(room_id)
+            # Room RPCs are scoped by the home's UUID in the locationid metadata.
+            headers = {"locationid": location.location_id}
+            current = await self._get_room_auto_params(identifier, headers)
+            if current.enabled == enabled:
+                return
+
+            request = _msg(f"{ROOM_NAMESPACE}.SetAutoControlParamsRequest")()
+            request.roomid.CopyFrom(identifier)
+            request.enabled = enabled
+            request.speedmin = current.speedmin
+            request.speedmax = current.speedmax
+            request.co2target = current.co2target
+            request.currentco2alg = current.currentco2alg
+            result = await call(
+                self.session,
+                f"{ROOM_NAMESPACE}.RoomServiceWriter",
+                "SetAutoControlParams",
+                request,
+                _msg(f"{ROOM_NAMESPACE}.SetAutoControlParamsResponse"),
+                token=self.access_token,
+                extra_headers=headers,
+            )
+            if result.WhichOneof("result") != "ok" or not result.ok:
+                raise TionError(_error_from(result) or "MagicAir did not accept the auto-control change")
+
+            current = await self._get_room_auto_params(identifier, headers)
+            if current.enabled != enabled:
+                raise TionError("MagicAir did not confirm the requested auto-control state")
+
+    async def _get_room_auto_params(self, room_id: Any, headers: dict[str, str]) -> Any:
+        result = await call(
+            self.session,
+            f"{ROOM_NAMESPACE}.RoomServiceReader",
+            "GetAutoControlParams",
+            room_id,
+            _msg(f"{ROOM_NAMESPACE}.GetAutoControlParamsResponse"),
+            token=self.access_token,
+            extra_headers=headers,
+        )
+        if result.WhichOneof("result") != "success":
+            raise TionError(_error_from(result) or "MagicAir did not return an auto-control profile")
+        return result.success
 
     async def set_dp(self, location: Location, device: Device, dp_id: int, value: Any) -> None:
         """Send a single DP update to a device."""

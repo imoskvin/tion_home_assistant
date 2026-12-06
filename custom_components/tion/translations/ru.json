@@ -61,6 +61,9 @@
   },
   "entity": {
     "switch": {
+      "auto_control": {
+        "name": "Автоуправление"
+      },
       "heater": {
         "name": "Обогрев"
       }

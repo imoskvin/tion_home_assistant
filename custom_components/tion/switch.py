@@ -10,7 +10,7 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .api import Device
+from .api import Device, Location, TionError
 from .const import (
     DOMAIN,
     DP_TURBO_ACTIVE,
@@ -23,7 +23,7 @@ from .coordinator import TionCoordinator
 
 
 async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddEntitiesCallback) -> None:
-    """Add heater and supported Turbo switches."""
+    """Add the supported device and room switches."""
     coordinator: TionCoordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
     async_add_entities(
         TionHeaterSwitch(coordinator, vid)
@@ -35,6 +35,19 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddE
         for vid, device in coordinator.data.devices.items()
         if device.model == MODEL_BREEZER_4S
     )
+    room_switches: list[TionRoomAutoSwitch] = []
+    for location in coordinator.data.locations.values():
+        if not location.location_id:
+            continue
+        breezers_by_room: dict[bytes, Device] = {}
+        for device in location.devices.values():
+            if device.is_breezer and device.room_id in location.room_auto_enabled:
+                breezers_by_room.setdefault(device.room_id, device)
+        room_switches.extend(
+            TionRoomAutoSwitch(coordinator, location, device)
+            for device in breezers_by_room.values()
+        )
+    async_add_entities(room_switches)
 
 
 class TionBreezerSwitch(CoordinatorEntity[TionCoordinator], SwitchEntity):
@@ -122,3 +135,39 @@ class TionTurboSwitch(TionBreezerSwitch):
         await self.coordinator.async_request_refresh()
         if not await self.coordinator.async_wait_dp(self._vid, DP_TURBO_ACTIVE, value):
             raise HomeAssistantError("The TION breezer did not confirm the requested Turbo state")
+
+
+class TionRoomAutoSwitch(TionBreezerSwitch):
+    """Control the native MagicAir auto-control profile of a room."""
+
+    _attr_translation_key = "auto_control"
+    _attr_icon = "mdi:fan-auto"
+
+    def __init__(self, coordinator: TionCoordinator, location: Location, device: Device) -> None:
+        super().__init__(coordinator, device.vid, "auto_control")
+        self._location_sid = location.sid
+        self._room_id = device.room_id
+        self._attr_unique_id = f"{location.location_id}_{self._room_id.hex()}_auto_control"
+
+    @property
+    def _location(self) -> Location | None:
+        return self.coordinator.data.locations.get(self._location_sid)
+
+    @property
+    def available(self) -> bool:
+        return self.coordinator.last_update_success and self.is_on is not None
+
+    @property
+    def is_on(self) -> bool | None:
+        location = self._location
+        return location.room_auto_enabled.get(self._room_id) if location else None
+
+    async def _set(self, value: bool) -> None:
+        location = self._location
+        if location is None:
+            raise HomeAssistantError("The MagicAir room is unavailable")
+        try:
+            await self.coordinator.api.set_room_auto_enabled(location, self._room_id, value)
+        except TionError as err:
+            raise HomeAssistantError(f"Unable to change MagicAir auto-control: {err}") from err
+        await self.coordinator.async_request_refresh()

@@ -10,6 +10,7 @@ from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.storage import Store
@@ -35,11 +36,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     coordinator: TionCoordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
     store = Store[dict[str, bool]](hass, 1, f"{DOMAIN}.{entry.entry_id}.turbo_auto_restore")
     turbo_restore = TurboRestore(store, await store.async_load() or {})
-    async_add_entities(
-        TionHeaterSwitch(coordinator, vid)
-        for vid, device in coordinator.data.devices.items()
-        if device.is_breezer
-    )
+    # Heating is now controlled by the climate entity.
+    registry = er.async_get(hass)
+    for entity in er.async_entries_for_config_entry(registry, entry.entry_id):
+        if (
+            entity.platform == DOMAIN
+            and entity.domain == "switch"
+            and entity.unique_id.endswith("_heater")
+        ):
+            registry.async_remove(entity.entity_id)
     async_add_entities(
         TionTurboSwitch(coordinator, vid, turbo_restore, entry)
         for vid, device in coordinator.data.devices.items()
@@ -84,29 +89,6 @@ class TionBreezerSwitch(CoordinatorEntity[TionCoordinator], SwitchEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self._set(False)
-
-
-class TionHeaterSwitch(TionBreezerSwitch):
-    """Keep the independent heater control available for existing callers."""
-
-    _attr_translation_key = "heater"
-    _attr_icon = "mdi:radiator"
-    _attr_entity_registry_visible_default = False
-
-    def __init__(self, coordinator: TionCoordinator, vid: str) -> None:
-        super().__init__(coordinator, vid, "heater")
-
-    @property
-    def is_on(self) -> bool | None:
-        return self._device.heater_enabled
-
-    async def _set(self, value: bool) -> None:
-        location = self.coordinator.location_of(self._vid)
-        if location is None:
-            return
-        device = self._device
-        await self.coordinator.api.set_dp(location, device, device.heater_dp, device.heater_command_value(value))
-        await self.coordinator.async_request_refresh()
 
 
 class TurboRestore:

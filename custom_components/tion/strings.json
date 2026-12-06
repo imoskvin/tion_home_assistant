@@ -77,9 +77,6 @@
     "switch": {
       "auto_control": {
         "name": "Auto control"
-      },
-      "heater": {
-        "name": "Heater"
       }
     },
     "select": {

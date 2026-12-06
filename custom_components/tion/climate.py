@@ -66,7 +66,6 @@ class TionClimate(CoordinatorEntity[TionCoordinator], ClimateEntity):
     _attr_target_temperature_step = 1
     _attr_has_entity_name = True
     _attr_name = None
-    _attr_icon = "mdi:air-filter"
 
     def __init__(self, coordinator: TionCoordinator, vid: str) -> None:
         super().__init__(coordinator)
@@ -119,6 +118,10 @@ class TionClimate(CoordinatorEntity[TionCoordinator], ClimateEntity):
         if (heater := device.heater_enabled) is None:
             return None
         return HVACMode.HEAT if heater else HVACMode.FAN_ONLY
+
+    @property
+    def icon(self) -> str:
+        return "mdi:heat-wave" if self.hvac_mode == HVACMode.HEAT else "mdi:air-filter"
 
     @property
     def current_temperature(self) -> float | None:

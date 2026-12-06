@@ -22,7 +22,7 @@ import struct
 import string
 import time
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 from uuid import UUID
 
 import aiohttp
@@ -530,7 +530,12 @@ class TionApi:
         await self.update_room_auto_profile(location, room_id, enabled=enabled)
 
     async def update_room_auto_profile(
-        self, location: Location, room_id: bytes, **changes: int | bool
+        self,
+        location: Location,
+        room_id: bytes,
+        *,
+        before_write: Callable[[], Awaitable[None]] | None = None,
+        **changes: int | bool,
     ) -> None:
         """Apply changes to the current room profile and confirm them from MagicAir."""
         if not location.location_id or not room_id:
@@ -547,6 +552,8 @@ class TionApi:
                 return
             if ("minimum" in changes or "maximum" in changes) and updated.minimum > updated.maximum:
                 raise TionError("Minimum fan speed cannot exceed maximum fan speed")
+            if before_write is not None:
+                await before_write()
 
             request = _msg(f"{ROOM_NAMESPACE}.SetAutoControlParamsRequest")()
             request.roomid.CopyFrom(identifier)

@@ -1,13 +1,17 @@
 """Switch platform for TION breezers."""
 from __future__ import annotations
 
+import asyncio
+import logging
+import time
 from typing import Any
 
 from homeassistant.components.switch import SwitchEntity
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .api import Device, Location, TionError
@@ -21,17 +25,21 @@ from .const import (
 )
 from .coordinator import TionCoordinator
 
+_LOGGER = logging.getLogger(__name__)
+
 
 async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddEntitiesCallback) -> None:
     """Add the supported device and room switches."""
     coordinator: TionCoordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
+    store = Store[dict[str, bool]](hass, 1, f"{DOMAIN}.{entry.entry_id}.turbo_auto_restore")
+    turbo_restore = TurboAutoRestore(store, await store.async_load() or {})
     async_add_entities(
         TionHeaterSwitch(coordinator, vid)
         for vid, device in coordinator.data.devices.items()
         if device.is_breezer
     )
     async_add_entities(
-        TionTurboSwitch(coordinator, vid)
+        TionTurboSwitch(coordinator, vid, turbo_restore)
         for vid, device in coordinator.data.devices.items()
         if device.model == MODEL_BREEZER_4S
     )
@@ -98,14 +106,45 @@ class TionHeaterSwitch(TionBreezerSwitch):
         await self.coordinator.async_request_refresh()
 
 
+class TurboAutoRestore:
+    """Keep track of auto-control suspended for Turbo, even across a restart."""
+
+    def __init__(self, store: Store[dict[str, bool]], pending: dict[str, bool]) -> None:
+        self._store = store
+        self._pending = pending
+        self._save_lock = asyncio.Lock()
+        self._room_locks: dict[str, asyncio.Lock] = {}
+
+    def lock_for(self, key: str) -> asyncio.Lock:
+        return self._room_locks.setdefault(key, asyncio.Lock())
+
+    def needs_restore(self, key: str) -> bool:
+        return self._pending.get(key, False)
+
+    async def set_pending(self, key: str, pending: bool) -> None:
+        async with self._save_lock:
+            if self.needs_restore(key) == pending:
+                return
+            updated = self._pending.copy()
+            if pending:
+                updated[key] = True
+            else:
+                updated.pop(key, None)
+            await self._store.async_save(updated)
+            self._pending = updated
+
+
 class TionTurboSwitch(TionBreezerSwitch):
-    """Use the 4S timer to enter and leave its native Turbo mode."""
+    """Use the 4S Turbo timer and temporarily suspend native room auto-control."""
 
     _attr_name = "Turbo"
     _attr_icon = "mdi:fan-plus"
 
-    def __init__(self, coordinator: TionCoordinator, vid: str) -> None:
+    def __init__(self, coordinator: TionCoordinator, vid: str, restore: TurboAutoRestore) -> None:
         super().__init__(coordinator, vid, "turbo")
+        self._restore = restore
+        self._restore_task: asyncio.Task[None] | None = None
+        self._restore_retry_at = 0.0
 
     @property
     def available(self) -> bool:
@@ -116,12 +155,102 @@ class TionTurboSwitch(TionBreezerSwitch):
         value = self._device.value(DP_TURBO_ACTIVE)
         return value if isinstance(value, bool) else None
 
-    async def _set(self, value: bool) -> None:
-        if self.is_on is value:
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(self._cancel_restore_task)
+        self._schedule_auto_restore()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        super()._handle_coordinator_update()
+        self._schedule_auto_restore()
+
+    @callback
+    def _cancel_restore_task(self) -> None:
+        if self._restore_task is not None:
+            self._restore_task.cancel()
+
+    @callback
+    def _schedule_auto_restore(self) -> None:
+        if self.is_on is not False or time.monotonic() < self._restore_retry_at:
+            return
+        if self._restore_task is not None and not self._restore_task.done():
             return
         location = self.coordinator.location_of(self._vid)
         if location is None:
+            return
+        room_id = self._device.room_id
+        key = self._restore_key(location, room_id)
+        if not self._restore.needs_restore(key) or self._restore.lock_for(key).locked():
+            return
+        self._restore_retry_at = time.monotonic() + 15
+        self._restore_task = self.hass.async_create_task(
+            self._async_restore_after_report(location, room_id, key)
+        )
+
+    def _restore_key(self, location: Location, room_id: bytes) -> str:
+        if location.location_id and room_id:
+            return f"{location.location_id}:{room_id.hex()}"
+        return f"device:{self._vid}"
+
+    async def _async_restore_after_report(self, location: Location, room_id: bytes, key: str) -> None:
+        try:
+            async with self._restore.lock_for(key):
+                if self.is_on is False:
+                    await self._restore_auto_if_stopped(location, room_id, key)
+        except Exception as err:  # noqa: BLE001 - keep the pending restore for the next update
+            _LOGGER.warning("Unable to restore MagicAir auto-control after Turbo: %s", err)
+
+    async def _set(self, value: bool) -> None:
+        location = self.coordinator.location_of(self._vid)
+        if location is None:
             raise HomeAssistantError("The TION breezer is unavailable")
+        room_id = self._device.room_id
+        key = self._restore_key(location, room_id)
+        async with self._restore.lock_for(key):
+            if value:
+                if self.is_on is not True:
+                    await self._start(location, room_id, key)
+            else:
+                if self.is_on is not False:
+                    await self._set_duration(location, False)
+                await self._restore_auto_if_stopped(location, room_id, key)
+
+    async def _start(self, location: Location, room_id: bytes, key: str) -> None:
+        attempted_turbo = False
+        try:
+            if location.location_id and room_id in location.room_auto_profiles:
+                await self.coordinator.api.update_room_auto_profile(
+                    location,
+                    room_id,
+                    enabled=False,
+                    before_write=lambda: self._restore.set_pending(key, True),
+                )
+            attempted_turbo = True
+            await self._set_duration(location, True)
+        except Exception:
+            try:
+                if attempted_turbo:
+                    await self._set_duration(location, False)
+                await self._restore_auto_if_stopped(location, room_id, key)
+            except Exception as err:  # noqa: BLE001 - preserve the original error and the saved restore
+                _LOGGER.warning("Unable to roll back a failed Turbo start: %s", err)
+            raise
+
+    async def _restore_auto_if_stopped(self, location: Location, room_id: bytes, key: str) -> None:
+        if not self._restore.needs_restore(key):
+            return
+        current = self.coordinator.data.locations.get(location.sid, location)
+        if any(
+            device.room_id == room_id and device.value(DP_TURBO_ACTIVE) is True
+            for device in current.devices.values()
+        ):
+            return
+        await self.coordinator.api.set_room_auto_enabled(current, room_id, True)
+        await self._restore.set_pending(key, False)
+        await self.coordinator.async_request_refresh()
+
+    async def _set_duration(self, location: Location, value: bool) -> None:
         duration = TURBO_DURATION_SECONDS if value else 0
         await self.coordinator.api.set_dp(location, self._device, DP_TURBO_TIME_TARGET, duration)
         await self.coordinator.async_request_refresh()

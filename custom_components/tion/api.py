@@ -536,7 +536,7 @@ class TionApi:
         *,
         before_write: Callable[[], Awaitable[None]] | None = None,
         **changes: int | bool,
-    ) -> None:
+    ) -> RoomAutoProfile:
         """Apply changes to the current room profile and confirm them from MagicAir."""
         if not location.location_id or not room_id:
             raise TionError("Missing MagicAir location or room ID")
@@ -549,7 +549,7 @@ class TionApi:
             current = await self._get_room_auto_params(identifier, headers)
             updated = replace(current, **changes)
             if updated == current:
-                return
+                return current
             if ("minimum" in changes or "maximum" in changes) and updated.minimum > updated.maximum:
                 raise TionError("Minimum fan speed cannot exceed maximum fan speed")
             if before_write is not None:
@@ -577,6 +577,7 @@ class TionApi:
             confirmed = await self._get_room_auto_params(identifier, headers)
             if any(getattr(confirmed, key) != value for key, value in changes.items()):
                 raise TionError("MagicAir did not confirm the requested auto-control profile")
+            return confirmed
 
     async def _get_room_auto_params(self, room_id: Any, headers: dict[str, str]) -> RoomAutoProfile:
         result = await call(

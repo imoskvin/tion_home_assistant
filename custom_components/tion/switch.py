@@ -220,12 +220,13 @@ class TionTurboSwitch(TionBreezerSwitch):
         attempted_turbo = False
         try:
             if location.location_id and room_id in location.room_auto_profiles:
-                await self.coordinator.api.update_room_auto_profile(
+                profile = await self.coordinator.api.update_room_auto_profile(
                     location,
                     room_id,
                     enabled=False,
                     before_write=lambda: self._restore.set_pending(key, True),
                 )
+                self.coordinator.async_publish_room_auto_profile(location.sid, room_id, profile)
             attempted_turbo = True
             await self._set_duration(location, True)
         except Exception:
@@ -246,9 +247,9 @@ class TionTurboSwitch(TionBreezerSwitch):
             for device in current.devices.values()
         ):
             return
-        await self.coordinator.api.set_room_auto_enabled(current, room_id, True)
+        profile = await self.coordinator.api.update_room_auto_profile(current, room_id, enabled=True)
+        self.coordinator.async_publish_room_auto_profile(current.sid, room_id, profile)
         await self._restore.set_pending(key, False)
-        await self.coordinator.async_request_refresh()
 
     async def _set_duration(self, location: Location, value: bool) -> None:
         duration = TURBO_DURATION_SECONDS if value else 0

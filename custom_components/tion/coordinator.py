@@ -15,6 +15,7 @@ from .api import (
     Device,
     Location,
     NatsConnection,
+    RoomAutoProfile,
     Structure,
     TionApi,
     TionAuthError,
@@ -215,6 +216,14 @@ class TionCoordinator(DataUpdateCoordinator[Structure]):
             if vid in location.devices:
                 return location
         return None
+
+    @callback
+    def async_publish_room_auto_profile(self, sid: str, room_id: bytes, profile: RoomAutoProfile) -> None:
+        """Publish the RoomService readback without waiting for a structure poll."""
+        location = self.data.locations.get(sid) if self.data else None
+        if location is not None and location.room_auto_profiles.get(room_id) != profile:
+            location.room_auto_profiles[room_id] = profile
+            self.async_update_listeners()
 
 
 def _dp_value(dp) -> Any:

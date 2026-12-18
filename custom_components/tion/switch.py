@@ -37,10 +37,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     coordinator: TionCoordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
     store = Store[dict[str, bool]](hass, 1, f"{DOMAIN}.{entry.entry_id}.turbo_auto_restore")
     pending = await store.async_load() or {}
-    # Older releases saved the backlight state under the heater key.
-    active_restores = {
-        key: value for key, value in pending.items() if not key.startswith("heater:")
-    }
+    active_restores = {}
+    for key, value in pending.items():
+        if key.startswith("heater:"):
+            # This legacy key stored the backlight, not the heater.
+            continue
+        if key.startswith("heater84:"):
+            # Old snapshots used the raw active-low bit as the enabled flag.
+            key = "heater_enabled:" + key.removeprefix("heater84:")
+            value = not value
+        active_restores[key] = value
     if active_restores != pending:
         await store.async_save(active_restores)
     turbo_restore = TurboRestore(store, active_restores)
@@ -176,7 +182,7 @@ class TionTurboSwitch(TionBreezerSwitch):
     ) -> None:
         super().__init__(coordinator, vid, "turbo")
         self._restore = restore
-        self._heater_key = f"heater84:{vid}"
+        self._heater_key = f"heater_enabled:{vid}"
         self._entry = entry
         self._restore_task: asyncio.Task[None] | None = None
         self._restore_retry_at = 0.0

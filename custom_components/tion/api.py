@@ -145,10 +145,13 @@ class Device:
     @property
     def heater_enabled(self) -> bool | None:
         value = self.value(self.heater_dp)
-        return bool(value) if value in (0, 1) else None
+        if value not in (0, 1):
+            return None
+        return value == self.heater_command_value(True)
 
     def heater_command_value(self, enabled: bool) -> int | bool:
-        return int(enabled) if self.model == MODEL_BREEZER_4S else enabled
+        # 4S DP 84 is active-low: 0 heats to the setpoint, 1 selects fan only.
+        return int(not enabled) if self.model == MODEL_BREEZER_4S else enabled
 
     def value(self, dp_id: int, default: Any = None) -> Any:
         return self.dp.get(dp_id, default)

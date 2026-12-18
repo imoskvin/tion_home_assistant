@@ -31,8 +31,8 @@ from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 from .const import (
     BREEZER_MODELS,
     DP_FLAP_MODE,
-    DP_HEATER_MODE,
     DP_HEATER_ON_OFF,
+    DP_HEATER_ON_OFF_4S,
     DP_ON_OFF,
     DP_STATE_FLAGS,
     FLAP_MODE_4S_OUTSIDE,
@@ -140,7 +140,7 @@ class Device:
 
     @property
     def heater_dp(self) -> int:
-        return DP_HEATER_MODE if self.model == MODEL_BREEZER_4S else DP_HEATER_ON_OFF
+        return DP_HEATER_ON_OFF_4S if self.model == MODEL_BREEZER_4S else DP_HEATER_ON_OFF
 
     @property
     def heater_enabled(self) -> bool | None:

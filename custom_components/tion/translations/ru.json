@@ -77,6 +77,14 @@
     "switch": {
       "auto_control": {
         "name": "Автоуправление"
+      },
+      "backlight": {
+        "name": "Подсветка"
+      }
+    },
+    "sensor": {
+      "heater_power": {
+        "name": "Мощность нагревателя"
       }
     },
     "select": {

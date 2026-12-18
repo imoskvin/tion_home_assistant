@@ -31,6 +31,7 @@ from .const import (
     DP_FAN_SPEED_LEVEL,
     DP_FAN_SPEED_PHY,
     DP_FILTER_HOURS,
+    DP_HEATER_POWER_PERCENT_4S,
     DP_HUMIDITY,
     DP_RSSI,
     DP_TEMP_INDOOR,
@@ -49,11 +50,12 @@ class SensorDescription:
 
     key: str
     dp_id: int
-    name: str
+    name: str | None
     unit: str | None = None
     device_class: SensorDeviceClass | None = None
     state_class: SensorStateClass | None = SensorStateClass.MEASUREMENT
     divisor: float = 1
+    translation_key: str | None = None
 
 
 BREEZER_SENSORS = [
@@ -63,6 +65,14 @@ BREEZER_SENSORS = [
     SensorDescription("speed_phy", DP_FAN_SPEED_PHY, "Air flow", "m³/h"),
     SensorDescription("filter_hours", DP_FILTER_HOURS, "Filter hours", "h", divisor=3600),
     SensorDescription("rssi", DP_RSSI, "RSSI", "dBm", SensorDeviceClass.SIGNAL_STRENGTH),
+]
+
+BREEZER_4S_SENSORS = [
+    *BREEZER_SENSORS,
+    SensorDescription(
+        "heater_power", DP_HEATER_POWER_PERCENT_4S, None, PERCENTAGE,
+        translation_key="heater_power",
+    ),
 ]
 
 GATE_SENSORS = [
@@ -83,6 +93,8 @@ async def async_setup_entry(
     for vid, device in coordinator.data.devices.items():
         if device.model in MAGICAIR_SENSOR_MODELS:
             descriptions = GATE_SENSORS
+        elif device.model == MODEL_BREEZER_4S:
+            descriptions = BREEZER_4S_SENSORS
         elif device.is_breezer:
             descriptions = BREEZER_SENSORS
         else:
@@ -104,7 +116,10 @@ class TionSensor(CoordinatorEntity[TionCoordinator], SensorEntity):
         self._vid = vid
         self._description = description
         self._attr_unique_id = f"{vid}_{description.key}"
-        self._attr_name = description.name
+        if description.translation_key is None:
+            self._attr_name = description.name
+        else:
+            self._attr_translation_key = description.translation_key
         self._attr_native_unit_of_measurement = description.unit
         self._attr_device_class = description.device_class
         self._attr_state_class = description.state_class

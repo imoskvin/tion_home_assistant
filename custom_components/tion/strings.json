@@ -77,6 +77,14 @@
     "switch": {
       "auto_control": {
         "name": "Auto control"
+      },
+      "backlight": {
+        "name": "Backlight"
+      }
+    },
+    "sensor": {
+      "heater_power": {
+        "name": "Heater power"
       }
     },
     "select": {

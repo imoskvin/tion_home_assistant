@@ -21,6 +21,7 @@ from .const import (
     CONF_TURBO_DURATIONS,
     DEFAULT_TURBO_DURATION_MINUTES,
     DOMAIN,
+    DP_BACKLIGHT_ON_OFF_4S,
     DP_TURBO_ACTIVE,
     DP_TURBO_TIME_TARGET,
     MANUFACTURER,
@@ -35,7 +36,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     """Add the supported device and room switches."""
     coordinator: TionCoordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
     store = Store[dict[str, bool]](hass, 1, f"{DOMAIN}.{entry.entry_id}.turbo_auto_restore")
-    turbo_restore = TurboRestore(store, await store.async_load() or {})
+    pending = await store.async_load() or {}
+    # Older releases saved the backlight state under the heater key.
+    active_restores = {
+        key: value for key, value in pending.items() if not key.startswith("heater:")
+    }
+    if active_restores != pending:
+        await store.async_save(active_restores)
+    turbo_restore = TurboRestore(store, active_restores)
     # Heating is now controlled by the climate entity.
     registry = er.async_get(hass)
     for entity in er.async_entries_for_config_entry(registry, entry.entry_id):
@@ -47,6 +55,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
             registry.async_remove(entity.entity_id)
     async_add_entities(
         TionTurboSwitch(coordinator, vid, turbo_restore, entry)
+        for vid, device in coordinator.data.devices.items()
+        if device.model == MODEL_BREEZER_4S
+    )
+    async_add_entities(
+        TionBacklightSwitch(coordinator, vid)
         for vid, device in coordinator.data.devices.items()
         if device.model == MODEL_BREEZER_4S
     )
@@ -91,6 +104,39 @@ class TionBreezerSwitch(CoordinatorEntity[TionCoordinator], SwitchEntity):
         await self._set(False)
 
 
+class TionBacklightSwitch(TionBreezerSwitch):
+    """Control the 4S display backlight."""
+
+    _attr_translation_key = "backlight"
+    _attr_icon = "mdi:brightness-6"
+
+    def __init__(self, coordinator: TionCoordinator, vid: str) -> None:
+        super().__init__(coordinator, vid, "backlight")
+
+    @property
+    def available(self) -> bool:
+        return super().available and self.is_on is not None
+
+    @property
+    def is_on(self) -> bool | None:
+        value = self._device.value(DP_BACKLIGHT_ON_OFF_4S)
+        return bool(value) if value in (0, 1) else None
+
+    async def _set(self, value: bool) -> None:
+        if self.is_on is value:
+            return
+        location = self.coordinator.location_of(self._vid)
+        if location is None:
+            raise HomeAssistantError("The TION breezer is unavailable")
+        command = int(value)
+        await self.coordinator.api.set_dp(location, self._device, DP_BACKLIGHT_ON_OFF_4S, command)
+        await self.coordinator.async_request_refresh()
+        if not await self.coordinator.async_wait_dp(
+            self._vid, DP_BACKLIGHT_ON_OFF_4S, command, timeout=25
+        ):
+            raise HomeAssistantError("The TION breezer did not confirm the requested backlight setting")
+
+
 class TurboRestore:
     """Keep settings suspended for Turbo, even across a restart."""
 
@@ -130,7 +176,7 @@ class TionTurboSwitch(TionBreezerSwitch):
     ) -> None:
         super().__init__(coordinator, vid, "turbo")
         self._restore = restore
-        self._heater_key = f"heater:{vid}"
+        self._heater_key = f"heater84:{vid}"
         self._entry = entry
         self._restore_task: asyncio.Task[None] | None = None
         self._restore_retry_at = 0.0

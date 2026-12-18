@@ -26,13 +26,14 @@ from .const import (
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     DP_CO2,
+    DP_HEATER_ON_OFF,
     DP_HUMIDITY,
     DP_STATE_FLAGS,
     DP_TEMP_OUTDOOR,
-    DP_TURBO_ACTIVE,
     MAGICAIR_SENSOR_MODELS,
     MODEL_BREEZER_4S,
     POLL_DPS,
+    POLL_DPS_4S,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -193,11 +194,12 @@ class TionCoordinator(DataUpdateCoordinator[Structure]):
                 query = _msg("iot.device.messaging.DPStateQuery")()
                 query.device_id = device.vid
                 query.command_id = int(time.time() * 1000) & 0xFFFFFFFF
-                datapoints = POLL_DPS
                 if device.model in MAGICAIR_SENSOR_MODELS:
                     datapoints = [DP_STATE_FLAGS, DP_TEMP_OUTDOOR, DP_HUMIDITY, DP_CO2]
                 elif device.model == MODEL_BREEZER_4S:
-                    datapoints = [*POLL_DPS, DP_TURBO_ACTIVE]
+                    datapoints = POLL_DPS_4S
+                else:
+                    datapoints = [*POLL_DPS, DP_HEATER_ON_OFF]
                 query.dp_ids_to_query.extend(datapoints)
                 try:
                     await connection.publish(f"hw.rx.{sid}.dps.{device.vid}", query.SerializeToString())

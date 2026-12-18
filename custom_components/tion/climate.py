@@ -36,6 +36,7 @@ from .const import (
     DP_TURBO_ACTIVE,
     MANUFACTURER,
     MODEL_BREEZER_3S,
+    MODEL_BREEZER_4S,
 )
 from .coordinator import TionCoordinator
 
@@ -141,11 +142,11 @@ class TionClimate(CoordinatorEntity[TionCoordinator], ClimateEntity):
 
     @property
     def min_temp(self) -> float:
-        return 10
+        return 0 if self._device.model == MODEL_BREEZER_4S else 10
 
     @property
     def max_temp(self) -> float:
-        return 28
+        return 30 if self._device.model == MODEL_BREEZER_4S else 28
 
     @property
     def fan_modes(self) -> list[str]:
@@ -192,13 +193,7 @@ class TionClimate(CoordinatorEntity[TionCoordinator], ClimateEntity):
         if not values:
             return
 
-        location = self._location
-        if location is None:
-            raise HomeAssistantError("The TION breezer is unavailable")
-        await self.coordinator.api.set_dps(location, device, values)
-        await self.coordinator.async_request_refresh()
-        if not await self.coordinator.async_wait_all(self._vid, values, timeout=25):
-            raise HomeAssistantError("The TION breezer did not confirm the requested mode")
+        await self._set_confirmed(values)
 
     async def async_turn_on(self) -> None:
         await self._set(DP_ON_OFF, True)
@@ -211,7 +206,7 @@ class TionClimate(CoordinatorEntity[TionCoordinator], ClimateEntity):
             await self.async_set_hvac_mode(hvac_mode)
         temperature = kwargs.get(ATTR_TEMPERATURE)
         if temperature is not None and self.hvac_mode == HVACMode.HEAT:
-            await self._set(DP_TARGET_TEMPERATURE, int(round(temperature * 10)))
+            await self._set_confirmed({DP_TARGET_TEMPERATURE: int(round(temperature * 10))})
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         if fan_mode == FAN_OFF:
@@ -238,6 +233,15 @@ class TionClimate(CoordinatorEntity[TionCoordinator], ClimateEntity):
                 DP_ON_OFF: True,
             }
         )
+
+    async def _set_confirmed(self, values: dict[int, Any]) -> None:
+        location = self._location
+        if location is None:
+            raise HomeAssistantError("The TION breezer is unavailable")
+        await self.coordinator.api.set_dps(location, self._device, values)
+        await self.coordinator.async_request_refresh()
+        if not await self.coordinator.async_wait_all(self._vid, values, timeout=25):
+            raise HomeAssistantError("The TION breezer did not confirm the requested setting")
 
     async def _set(self, dp_id: int, value: Any) -> None:
         await self._set_many({dp_id: value})

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any
 
 from homeassistant.components.climate.const import (
@@ -17,13 +18,13 @@ from homeassistant.components.climate import (
     HVACMode,
 )
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .api import Device, Location
+from .api import Device, Location, TionError
 from .const import (
     DOMAIN,
     DP_FAN_SPEED_LEVEL,
@@ -34,11 +35,13 @@ from .const import (
     DP_TEMP_INDOOR,
     DP_TEMP_OUTDOOR,
     DP_TURBO_ACTIVE,
+    DP_TURBO_TIME_TARGET,
     MANUFACTURER,
     MODEL_BREEZER_3S,
     MODEL_BREEZER_4S,
 )
 from .coordinator import TionCoordinator
+from .restore import room_key, turbo_active
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -72,6 +75,8 @@ class TionClimate(CoordinatorEntity[TionCoordinator], ClimateEntity):
         super().__init__(coordinator)
         self._vid = vid
         self._attr_unique_id = vid
+        self._resume_task: asyncio.Task[None] | None = None
+        self._resume_retry_at = 0.0
 
     @property
     def _device(self) -> Device:
@@ -189,17 +194,119 @@ class TionClimate(CoordinatorEntity[TionCoordinator], ClimateEntity):
         if device.heater_enabled is not enable_heater:
             values[device.heater_dp] = device.heater_command_value(enable_heater)
         if not device.is_on:
-            values[DP_ON_OFF] = True
-        if not values:
-            return
-
-        await self._set_confirmed(values)
+            await self._set_power(True, values)
+        elif values:
+            await self._set_confirmed(values)
 
     async def async_turn_on(self) -> None:
-        await self._set(DP_ON_OFF, True)
+        await self._set_power(True)
 
     async def async_turn_off(self) -> None:
-        await self._set(DP_ON_OFF, False)
+        await self._set_power(False)
+
+    async def _set_power(self, enabled: bool, settings: dict[int, Any] | None = None) -> None:
+        """Serialize power, Turbo and Auto Control transitions within the room."""
+        location = self._location
+        if location is None:
+            raise HomeAssistantError("The TION breezer is unavailable")
+        key = room_key(location, self._device)
+        restore = self.coordinator.restore
+        async with restore.lock_for(key):
+            try:
+                if enabled:
+                    await self._set_confirmed({**(settings or {}), DP_ON_OFF: True})
+                    await self._resume_auto(key)
+                else:
+                    await self._power_off(key)
+            except TionError as err:
+                raise HomeAssistantError(f"Unable to change TION power or auto-control: {err}") from err
+
+    async def _power_off(self, key: str) -> None:
+        location = self._location
+        room_id = self._device.room_id
+        restore = self.coordinator.restore
+        try:
+            if location.location_id and room_id in location.room_auto_profiles:
+                # The API reads the actual profile under its own lock. Its callback
+                # only runs if the flag changes from enabled to disabled.
+                profile = await self.coordinator.api.update_room_auto_profile(
+                    location, room_id, enabled=False,
+                    before_write=lambda: restore.remember_off(key, self._vid, True),
+                )
+                if restore.off_snapshot(key, self._vid) is None:
+                    await restore.remember_off(key, self._vid, False)
+                self.coordinator.async_publish_room_auto_profile(location.sid, room_id, profile)
+            if self._device.value(DP_TURBO_ACTIVE) is True:
+                await self.coordinator.api.set_dp(location, self._device, DP_TURBO_TIME_TARGET, 0)
+                await self.coordinator.async_request_refresh()
+                if not await self.coordinator.async_wait_dp(self._vid, DP_TURBO_ACTIVE, False, timeout=25):
+                    raise HomeAssistantError("The TION breezer did not confirm stopping Turbo")
+            await self._set_confirmed({DP_ON_OFF: False})
+        except Exception:
+            # If it stayed on, undo the suspension. A failed rollback is retried
+            # from subsequent hardware reports, including after a restart.
+            try:
+                await self._resume_auto(key)
+            except Exception as err:
+                _LOGGER.warning("Unable to roll back TION auto-control: %s", err)
+            raise
+
+    async def _resume_auto(self, key: str) -> None:
+        restore = self.coordinator.restore
+        enabled = restore.off_snapshot(key, self._vid)
+        location = self._location
+        device = self._device
+        if enabled is None or location is None or not device.is_on or room_key(location, device) != key:
+            return
+        if turbo_active(location, device.room_id):
+            return
+        if restore.room_off_snapshot(key, exclude=self._vid) is None:
+            profile = await self.coordinator.api.update_room_auto_profile(
+                location, device.room_id, enabled=enabled
+            )
+            self.coordinator.async_publish_room_auto_profile(location.sid, device.room_id, profile)
+            # A Turbo interrupted by Off has now been restored as well.
+            await restore.save(key, None)
+        await restore.forget_off(key, self._vid)
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(self._cancel_resume)
+        self._schedule_resume()
+
+    @callback
+    def _cancel_resume(self) -> None:
+        if self._resume_task is not None:
+            self._resume_task.cancel()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        super()._handle_coordinator_update()
+        self._schedule_resume()
+
+    @callback
+    def _schedule_resume(self) -> None:
+        """Handle a physical power-on or retry a pending cloud write."""
+        location = self._location
+        if location is None or not self._device.is_on or not self.available:
+            return
+        key = room_key(location, self._device)
+        restore = self.coordinator.restore
+        if restore.off_snapshot(key, self._vid) is None or restore.lock_for(key).locked():
+            return
+        if self._resume_task is not None and not self._resume_task.done():
+            return
+        if time.monotonic() < self._resume_retry_at or turbo_active(location, self._device.room_id):
+            return
+        self._resume_task = self.hass.async_create_task(self._retry_resume(key))
+
+    async def _retry_resume(self, key: str) -> None:
+        try:
+            async with self.coordinator.restore.lock_for(key):
+                await self._resume_auto(key)
+        except Exception as err:
+            self._resume_retry_at = time.monotonic() + 15
+            _LOGGER.warning("Unable to restore TION auto-control: %s", err)
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
         if (hvac_mode := kwargs.get("hvac_mode")) is not None:
@@ -210,14 +317,15 @@ class TionClimate(CoordinatorEntity[TionCoordinator], ClimateEntity):
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         if fan_mode == FAN_OFF:
-            await self._set(DP_ON_OFF, False)
+            await self.async_turn_off()
             return
         try:
             speed = int(fan_mode)
         except (TypeError, ValueError):
             return
         if not self._device.is_on:
-            await self._set(DP_ON_OFF, True)
+            await self._set_power(True, {DP_FAN_SPEED_LEVEL: speed})
+            return
         await self._set(DP_FAN_SPEED_LEVEL, speed)
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
@@ -225,13 +333,13 @@ class TionClimate(CoordinatorEntity[TionCoordinator], ClimateEntity):
         if speed is None:
             return
         device = self._device
-        await self._set_many(
+        await self._set_power(
+            True,
             {
                 device.heater_dp: device.heater_command_value(False),
                 DP_FLAP_MODE: device.outside_flap_mode,
                 DP_FAN_SPEED_LEVEL: speed,
-                DP_ON_OFF: True,
-            }
+            },
         )
 
     async def _set_confirmed(self, values: dict[int, Any]) -> None:

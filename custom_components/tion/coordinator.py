@@ -35,6 +35,7 @@ from .const import (
     POLL_DPS,
     POLL_DPS_4S,
 )
+from .restore import RoomRestore
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -45,7 +46,13 @@ _DP_VALUE = "iot.device.messaging.DPValue"
 class TionCoordinator(DataUpdateCoordinator[Structure]):
     """Poll locations and keep device datapoints up to date via NATS."""
 
-    def __init__(self, hass: HomeAssistant, api: TionApi, scan_interval: int = DEFAULT_SCAN_INTERVAL) -> None:
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        api: TionApi,
+        restore: RoomRestore,
+        scan_interval: int = DEFAULT_SCAN_INTERVAL,
+    ) -> None:
         super().__init__(
             hass,
             _LOGGER,
@@ -53,6 +60,7 @@ class TionCoordinator(DataUpdateCoordinator[Structure]):
             update_interval=timedelta(seconds=scan_interval),
         )
         self.api = api
+        self.restore = restore
         self.scan_interval = scan_interval
         self._nats_subscriptions: dict[str, NatsConnection] = {}
         self._unsub_debounce = None

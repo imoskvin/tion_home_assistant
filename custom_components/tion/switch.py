@@ -13,7 +13,6 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .api import Device, Location, TionError
@@ -28,6 +27,7 @@ from .const import (
     MODEL_BREEZER_4S,
 )
 from .coordinator import TionCoordinator
+from .restore import RoomRestore, room_key, turbo_active
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -35,21 +35,7 @@ _LOGGER = logging.getLogger(__name__)
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
     """Add the supported device and room switches."""
     coordinator: TionCoordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
-    store = Store[dict[str, bool]](hass, 1, f"{DOMAIN}.{entry.entry_id}.turbo_auto_restore")
-    pending = await store.async_load() or {}
-    active_restores = {}
-    for key, value in pending.items():
-        if key.startswith("heater:"):
-            # This legacy key stored the backlight, not the heater.
-            continue
-        if key.startswith("heater84:"):
-            # Old snapshots used the raw active-low bit as the enabled flag.
-            key = "heater_enabled:" + key.removeprefix("heater84:")
-            value = not value
-        active_restores[key] = value
-    if active_restores != pending:
-        await store.async_save(active_restores)
-    turbo_restore = TurboRestore(store, active_restores)
+    turbo_restore = coordinator.restore
     # Heating is now controlled by the climate entity.
     registry = er.async_get(hass)
     for entity in er.async_entries_for_config_entry(registry, entry.entry_id):
@@ -143,34 +129,6 @@ class TionBacklightSwitch(TionBreezerSwitch):
             raise HomeAssistantError("The TION breezer did not confirm the requested backlight setting")
 
 
-class TurboRestore:
-    """Keep settings suspended for Turbo, even across a restart."""
-
-    def __init__(self, store: Store[dict[str, bool]], pending: dict[str, bool]) -> None:
-        self._store = store
-        self._pending = pending
-        self._save_lock = asyncio.Lock()
-        self._room_locks: dict[str, asyncio.Lock] = {}
-
-    def lock_for(self, key: str) -> asyncio.Lock:
-        return self._room_locks.setdefault(key, asyncio.Lock())
-
-    def saved(self, key: str) -> bool | None:
-        return self._pending.get(key)
-
-    async def save(self, key: str, value: bool | None) -> None:
-        async with self._save_lock:
-            if self.saved(key) is value:
-                return
-            updated = self._pending.copy()
-            if value is None:
-                updated.pop(key, None)
-            else:
-                updated[key] = value
-            await self._store.async_save(updated)
-            self._pending = updated
-
-
 class TionTurboSwitch(TionBreezerSwitch):
     """Use the 4S Turbo timer and temporarily suspend heating and auto-control."""
 
@@ -178,7 +136,7 @@ class TionTurboSwitch(TionBreezerSwitch):
     _attr_icon = "mdi:fan-plus"
 
     def __init__(
-        self, coordinator: TionCoordinator, vid: str, restore: TurboRestore, entry: ConfigEntry
+        self, coordinator: TionCoordinator, vid: str, restore: RoomRestore, entry: ConfigEntry
     ) -> None:
         super().__init__(coordinator, vid, "turbo")
         self._restore = restore
@@ -222,7 +180,7 @@ class TionTurboSwitch(TionBreezerSwitch):
         if location is None:
             return
         room_id = self._device.room_id
-        key = self._restore_key(location, room_id)
+        key = room_key(location, self._device)
         if self._restore.lock_for(key).locked():
             return
         heater = self._device.heater_enabled
@@ -230,17 +188,15 @@ class TionTurboSwitch(TionBreezerSwitch):
         if active:
             if heater is None or (heater is False and saved_heater is not None):
                 return
-        elif saved_heater is None and self._restore.saved(key) is not True:
+        elif saved_heater is None and (
+            self._restore.saved(key) is not True
+            or self._restore.room_off_snapshot(key) is not None
+        ):
             return
         self._restore_retry_at = time.monotonic() + 15
         self._restore_task = self.hass.async_create_task(
             self._async_reconcile(location, room_id, key)
         )
-
-    def _restore_key(self, location: Location, room_id: bytes) -> str:
-        if location.location_id and room_id:
-            return f"{location.location_id}:{room_id.hex()}"
-        return f"device:{self._vid}"
 
     async def _async_reconcile(self, location: Location, room_id: bytes, key: str) -> None:
         try:
@@ -262,7 +218,7 @@ class TionTurboSwitch(TionBreezerSwitch):
         if location is None:
             raise HomeAssistantError("The TION breezer is unavailable")
         room_id = self._device.room_id
-        key = self._restore_key(location, room_id)
+        key = room_key(location, self._device)
         async with self._restore.lock_for(key):
             if value:
                 if self.is_on is not True:
@@ -328,10 +284,7 @@ class TionTurboSwitch(TionBreezerSwitch):
         if self._restore.saved(key) is not True:
             return
         current = self.coordinator.data.locations.get(location.sid, location)
-        if any(
-            device.room_id == room_id and device.value(DP_TURBO_ACTIVE) is True
-            for device in current.devices.values()
-        ):
+        if self._restore.room_off_snapshot(key) is not None or turbo_active(current, room_id):
             return
         profile = await self.coordinator.api.update_room_auto_profile(current, room_id, enabled=True)
         self.coordinator.async_publish_room_auto_profile(current.sid, room_id, profile)
@@ -379,7 +332,12 @@ class TionRoomAutoSwitch(TionBreezerSwitch):
         if location is None:
             raise HomeAssistantError("The MagicAir room is unavailable")
         try:
-            await self.coordinator.api.set_room_auto_enabled(location, self._room_id, value)
+            restore = self.coordinator.restore
+            key = room_key(location, self._device)
+            async with restore.lock_for(key):
+                if value and restore.room_off_snapshot(key) is not None:
+                    raise HomeAssistantError("Turn the breezer on before enabling auto-control")
+                await self.coordinator.api.set_room_auto_enabled(location, self._room_id, value)
         except TionError as err:
             raise HomeAssistantError(f"Unable to change MagicAir auto-control: {err}") from err
         await self.coordinator.async_request_refresh()

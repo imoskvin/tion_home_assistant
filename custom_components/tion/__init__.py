@@ -14,6 +14,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from .api import TionApi, Tokens
 from .const import CONF_REFRESH_TOKEN, DEFAULT_SCAN_INTERVAL, DOMAIN
 from .coordinator import TionCoordinator
+from .restore import async_load_restore
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -49,8 +50,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
 
     api = TionApi(session, tokens, on_tokens=_store_tokens)
+    restore = await async_load_restore(hass, entry.entry_id)
     coordinator = TionCoordinator(
-        hass, api, entry.options.get("scan_interval", DEFAULT_SCAN_INTERVAL)
+        hass, api, restore, entry.options.get("scan_interval", DEFAULT_SCAN_INTERVAL)
     )
     await coordinator.async_config_entry_first_refresh()
 

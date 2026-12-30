@@ -1,58 +1,10 @@
 """Offline power/auto-control regression tests using the real TION API messages."""
 import asyncio
-import importlib
-from pathlib import Path
-import sys
 import types
 import unittest
 from unittest.mock import patch
 
-
-class Entity:
-    def __init__(self, coordinator):
-        self.coordinator = coordinator
-        self.hass = types.SimpleNamespace(async_create_task=asyncio.create_task)
-
-    @classmethod
-    def __class_getitem__(cls, key):
-        return cls
-
-    async def async_added_to_hass(self):
-        pass
-
-    def async_on_remove(self, callback):
-        pass
-
-    def _handle_coordinator_update(self):
-        pass
-
-
-def load_modules():
-    """Import the platforms without starting Home Assistant."""
-    def stub(name, **values):
-        sys.modules[name] = types.ModuleType(name)
-        vars(sys.modules[name]).update(values)
-
-    with patch.dict(sys.modules):
-        stub("tion_test", __path__=[str(Path(__file__).resolve().parents[1] / "custom_components/tion")])
-        stub("tion_test.coordinator", TionCoordinator=object)
-        stub("homeassistant.components.switch", SwitchEntity=object)
-        stub("homeassistant.config_entries", ConfigEntry=object)
-        stub("homeassistant.core", HomeAssistant=object, callback=lambda fn: fn)
-        stub("homeassistant.const", ATTR_TEMPERATURE="temperature", UnitOfTemperature=types.SimpleNamespace(CELSIUS="C"))
-        stub("homeassistant.exceptions", HomeAssistantError=RuntimeError)
-        stub("homeassistant.helpers", entity_registry=None)
-        stub("homeassistant.helpers.entity", DeviceInfo=dict)
-        stub("homeassistant.helpers.entity_platform", AddEntitiesCallback=object)
-        stub("homeassistant.helpers.storage", Store=dict)
-        stub("homeassistant.helpers.update_coordinator", CoordinatorEntity=Entity)
-        stub("homeassistant.components.climate.const", PRESET_SLEEP="sleep", PRESET_BOOST="boost", PRESET_COMFORT="comfort")
-        stub("homeassistant.components.climate", FAN_OFF="off", ClimateEntity=object,
-             ClimateEntityFeature=object, HVACMode=types.SimpleNamespace(HEAT="heat", OFF="off", FAN_ONLY="fan_only"))
-        return tuple(importlib.import_module("tion_test." + name) for name in ("api", "restore", "climate", "switch"))
-
-
-api, restore, climate, switch = load_modules()
+from ha_stubs import api, climate, restore, switch
 
 
 class PowerTests(unittest.IsolatedAsyncioTestCase):

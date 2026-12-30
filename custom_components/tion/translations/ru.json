@@ -80,11 +80,56 @@
       },
       "backlight": {
         "name": "Подсветка"
+      },
+      "beeper": {
+        "name": "Звуковые сигналы"
       }
     },
     "sensor": {
       "heater_power": {
         "name": "Мощность нагревателя"
+      },
+      "mainboard_temperature": {
+        "name": "Температура основной платы"
+      },
+      "powerboard_temperature": {
+        "name": "Температура силовой платы"
+      },
+      "engine_hours": {
+        "name": "Наработка двигателя"
+      },
+      "available_fan_speed": {
+        "name": "Максимальная доступная скорость"
+      },
+      "firmware_version": {
+        "name": "Версия прошивки"
+      },
+      "hardware_version": {
+        "name": "Аппаратная версия"
+      },
+      "turbo_remaining": {
+        "name": "Осталось до окончания Turbo"
+      },
+      "turbo_target": {
+        "name": "Уставка таймера Turbo"
+      },
+      "state_flags": {
+        "name": "Флаги состояния"
+      },
+      "climate_flags": {
+        "name": "Климатические флаги"
+      },
+      "extended_flags": {
+        "name": "Дополнительные флаги"
+      },
+      "error_flags": {
+        "name": "Флаги ошибок"
+      },
+      "turbo_error": {
+        "name": "Код ошибки Turbo"
+      },
+      "command_source": {
+        "name": "Код источника команды"
       }
     },
     "select": {
@@ -95,6 +140,23 @@
           "mixed": "Смешанный",
           "inside": "Из помещения"
         }
+      }
+    },
+    "binary_sensor": {
+      "heating": {
+        "name": "Идёт нагрев"
+      },
+      "heater_status": {
+        "name": "Флаг нагревателя"
+      },
+      "timer_active": {
+        "name": "Таймер активен"
+      },
+      "magicair_control": {
+        "name": "Управляется MagicAir"
+      },
+      "auto_mode_indicator": {
+        "name": "Индикатор авторежима"
       }
     }
   }

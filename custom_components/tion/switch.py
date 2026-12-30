@@ -20,9 +20,11 @@ from .const import (
     CONF_TURBO_DURATIONS,
     DEFAULT_TURBO_DURATION_MINUTES,
     DOMAIN,
-    DP_BACKLIGHT_ON_OFF_4S,
+    DP_BACKLIGHT_ON_OFF,
+    DP_BEEPER_ON_OFF,
     DP_TURBO_ACTIVE,
     DP_TURBO_TIME_TARGET,
+    MAGICAIR_V4_MODELS,
     MANUFACTURER,
     MODEL_BREEZER_4S,
 )
@@ -53,6 +55,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     async_add_entities(
         TionBacklightSwitch(coordinator, vid)
         for vid, device in coordinator.data.devices.items()
+        if device.model == MODEL_BREEZER_4S or device.model in MAGICAIR_V4_MODELS
+    )
+    async_add_entities(
+        TionBeeperSwitch(coordinator, vid)
+        for vid, device in coordinator.data.devices.items()
         if device.model == MODEL_BREEZER_4S
     )
     async_add_entities(
@@ -62,8 +69,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     )
 
 
-class TionBreezerSwitch(CoordinatorEntity[TionCoordinator], SwitchEntity):
-    """A switch associated with a breezer."""
+class TionDeviceSwitch(CoordinatorEntity[TionCoordinator], SwitchEntity):
+    """A switch associated with a TION device."""
 
     _attr_has_entity_name = True
 
@@ -96,14 +103,13 @@ class TionBreezerSwitch(CoordinatorEntity[TionCoordinator], SwitchEntity):
         await self._set(False)
 
 
-class TionBacklightSwitch(TionBreezerSwitch):
-    """Control the 4S display backlight."""
+class TionIndicatorSwitch(TionDeviceSwitch):
+    """Both the light and beeper expect an integer, not a protobuf boolean."""
 
-    _attr_translation_key = "backlight"
-    _attr_icon = "mdi:brightness-6"
+    _dp: int
 
     def __init__(self, coordinator: TionCoordinator, vid: str) -> None:
-        super().__init__(coordinator, vid, "backlight")
+        super().__init__(coordinator, vid, self._attr_translation_key)
 
     @property
     def available(self) -> bool:
@@ -111,7 +117,7 @@ class TionBacklightSwitch(TionBreezerSwitch):
 
     @property
     def is_on(self) -> bool | None:
-        value = self._device.value(DP_BACKLIGHT_ON_OFF_4S)
+        value = self._device.value(self._dp)
         return bool(value) if value in (0, 1) else None
 
     async def _set(self, value: bool) -> None:
@@ -119,17 +125,33 @@ class TionBacklightSwitch(TionBreezerSwitch):
             return
         location = self.coordinator.location_of(self._vid)
         if location is None:
-            raise HomeAssistantError("The TION breezer is unavailable")
+            raise HomeAssistantError("The TION device is unavailable")
         command = int(value)
-        await self.coordinator.api.set_dp(location, self._device, DP_BACKLIGHT_ON_OFF_4S, command)
+        await self.coordinator.api.set_dp(location, self._device, self._dp, command)
         await self.coordinator.async_request_refresh()
         if not await self.coordinator.async_wait_dp(
-            self._vid, DP_BACKLIGHT_ON_OFF_4S, command, timeout=25
+            self._vid, self._dp, command, timeout=25
         ):
-            raise HomeAssistantError("The TION breezer did not confirm the requested backlight setting")
+            raise HomeAssistantError("The TION device did not confirm the indicator setting")
 
 
-class TionTurboSwitch(TionBreezerSwitch):
+class TionBacklightSwitch(TionIndicatorSwitch):
+    """Control the 4S display or the MagicAir indicator."""
+
+    _dp = DP_BACKLIGHT_ON_OFF
+    _attr_translation_key = "backlight"
+    _attr_icon = "mdi:brightness-6"
+
+
+class TionBeeperSwitch(TionIndicatorSwitch):
+    """Control the audible feedback of a 4S breezer."""
+
+    _dp = DP_BEEPER_ON_OFF
+    _attr_translation_key = "beeper"
+    _attr_icon = "mdi:volume-high"
+
+
+class TionTurboSwitch(TionDeviceSwitch):
     """Use the 4S Turbo timer and temporarily suspend heating and auto-control."""
 
     _attr_name = "Turbo"
@@ -301,7 +323,7 @@ class TionTurboSwitch(TionBreezerSwitch):
             raise HomeAssistantError("The TION breezer did not confirm the requested Turbo state")
 
 
-class TionRoomAutoSwitch(TionBreezerSwitch):
+class TionRoomAutoSwitch(TionDeviceSwitch):
     """Control the native MagicAir auto-control profile of a room."""
 
     _attr_translation_key = "auto_control"

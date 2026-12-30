@@ -25,15 +25,15 @@ from .api import (
 from .const import (
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
-    DP_CO2,
     DP_HEATER_ON_OFF,
-    DP_HUMIDITY,
-    DP_STATE_FLAGS,
-    DP_TEMP_OUTDOOR,
+    DP_RSSI,
     MAGICAIR_SENSOR_MODELS,
+    MAGICAIR_V4_MODELS,
     MODEL_BREEZER_4S,
     POLL_DPS,
     POLL_DPS_4S,
+    POLL_DPS_MAGICAIR,
+    POLL_DPS_MAGICAIR_V4,
 )
 from .restore import RoomRestore
 
@@ -131,6 +131,10 @@ class TionCoordinator(DataUpdateCoordinator[Structure]):
             vid = device.vid
             for dp in report.dps:
                 value = _dp_value(dp)
+                if dp.dp_id == DP_RSSI and (
+                    not dp.valid or type(value) not in (int, float) or not -150 <= value <= 150
+                ):
+                    value = None
                 pending = self._pending.get((vid, dp.dp_id))
                 if pending is not None:
                     expected, deadline = pending
@@ -194,25 +198,36 @@ class TionCoordinator(DataUpdateCoordinator[Structure]):
         return None
 
     async def _query_state(self, structure: Structure) -> None:
+        command_id = int(time.time() * 1000)
         for sid, location in structure.locations.items():
             connection = self._nats_subscriptions.get(sid)
             if connection is None or connection.closed:
                 continue
             for device in location.devices.values():
-                query = _msg("iot.device.messaging.DPStateQuery")()
-                query.device_id = device.vid
-                query.command_id = int(time.time() * 1000) & 0xFFFFFFFF
-                if device.model in MAGICAIR_SENSOR_MODELS:
-                    datapoints = [DP_STATE_FLAGS, DP_TEMP_OUTDOOR, DP_HUMIDITY, DP_CO2]
+                if device.model in MAGICAIR_V4_MODELS:
+                    datapoints = POLL_DPS_MAGICAIR_V4
+                elif device.model in MAGICAIR_SENSOR_MODELS:
+                    datapoints = POLL_DPS_MAGICAIR
                 elif device.model == MODEL_BREEZER_4S:
                     datapoints = POLL_DPS_4S
                 else:
                     datapoints = [*POLL_DPS, DP_HEATER_ON_OFF]
-                query.dp_ids_to_query.extend(datapoints)
-                try:
-                    await connection.publish(f"hw.rx.{sid}.dps.{device.vid}", query.SerializeToString())
-                except Exception:  # noqa: BLE001
-                    continue
+                # Keep the query size within the batches tested through MagicAir.
+                for start in range(0, len(datapoints), 15):
+                    if start:
+                        await asyncio.sleep(0.15)
+                    command_id += 1
+                    query = _msg("iot.device.messaging.DPStateQuery")(
+                        device_id=device.vid,
+                        command_id=command_id & 0xFFFFFFFF,
+                        dp_ids_to_query=datapoints[start:start + 15],
+                    )
+                    try:
+                        await connection.publish(
+                            f"hw.rx.{sid}.dps.{device.vid}", query.SerializeToString()
+                        )
+                    except Exception as err:  # noqa: BLE001
+                        _LOGGER.debug("TION state query failed: %s", err)
         # Give the hardware a moment to answer before entities are written.
         await asyncio.sleep(1)
 

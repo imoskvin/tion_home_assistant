@@ -72,11 +72,56 @@
       },
       "backlight": {
         "name": "Backlight"
+      },
+      "beeper": {
+        "name": "Sound feedback"
       }
     },
     "sensor": {
       "heater_power": {
         "name": "Heater power"
+      },
+      "mainboard_temperature": {
+        "name": "Mainboard temperature"
+      },
+      "powerboard_temperature": {
+        "name": "Power board temperature"
+      },
+      "engine_hours": {
+        "name": "Motor runtime"
+      },
+      "available_fan_speed": {
+        "name": "Maximum available fan speed"
+      },
+      "firmware_version": {
+        "name": "Firmware version"
+      },
+      "hardware_version": {
+        "name": "Hardware version"
+      },
+      "turbo_remaining": {
+        "name": "Turbo time remaining"
+      },
+      "turbo_target": {
+        "name": "Turbo timer setting"
+      },
+      "state_flags": {
+        "name": "State flags"
+      },
+      "climate_flags": {
+        "name": "Climate flags"
+      },
+      "extended_flags": {
+        "name": "Extended flags"
+      },
+      "error_flags": {
+        "name": "Error flags"
+      },
+      "turbo_error": {
+        "name": "Turbo error code"
+      },
+      "command_source": {
+        "name": "Command source code"
       }
     },
     "select": {
@@ -87,6 +132,23 @@
           "mixed": "Mixed",
           "inside": "Recirculation"
         }
+      }
+    },
+    "binary_sensor": {
+      "heating": {
+        "name": "Heating active"
+      },
+      "heater_status": {
+        "name": "Heater status flag"
+      },
+      "timer_active": {
+        "name": "Timer active"
+      },
+      "magicair_control": {
+        "name": "Controlled by MagicAir"
+      },
+      "auto_mode_indicator": {
+        "name": "Auto mode indicator"
       }
     }
   }
